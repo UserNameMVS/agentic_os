@@ -35,9 +35,17 @@ app/
 components/ui/                # shadcn/ui примитивы (button, card, alert, badge, ...)
 lib/utils.ts                  # cn() — merge классов (clsx + tailwind-merge)
 src/
-  agents/healthCoach.ts       # COACH_PROMPT + askCoach(model, baseContext, previousPlan, issues)
-  agents/safetyReviewer.ts    # REVIEWER_PROMPT + ReviewSchema(zod) + askReviewer(model, ...)
-  harness/runHealthAgent.ts   # runHealthAgent(task): весь loop, провайдеры, предфильтр
+  agents/healthCoach.ts       # askCoach(model, baseContext, previousPlan, issues) — промпт из prompts/
+  agents/safetyReviewer.ts     # askReviewer(model, reviewerPrompt, plan) — промпт из prompts/
+  harness/runHealthAgent.ts    # runHealthAgent(task, maxRounds=3): оркестратор, провайдеры, предфильтр
+  harness/validateReview.ts    # ReviewSchema (zod) + parseReview + safeReviewWithRetry (один ретрай)
+  harness/rounds.ts            # RoundState { round, plan, review } + история раундов (RoundsTracker)
+  harness/score.ts             # computeScore: итоговый score (последний approve) + флаг improved
+  harness/promptVersions.ts    # загрузка промптов; ACTIVE_PROMPTS = { coach: 'v1', reviewer: 'v1' }
+prompts/
+  healthCoach.v1.md             # системный промпт Health Coach (активная v1)
+  healthCoach.v2.md            # пример смены версии без правок кода
+  safetyReviewer.v1.md         # системный промпт Safety Reviewer
 data/
   profile.md                  # профиль пользователя (читается агентом на каждый запуск)
   log.md                      # дневник (сон, еда, тренировки)
@@ -52,7 +60,7 @@ docs/PROMPT.md                # постановка задачи для пор�
 - **Язык**: комментарии, промпты, ошибки и логи — на русском. Единственное исключение — именование кода и UI-строки shadcn по умолчанию.
 - **Консольные логи**: с эмодзи-префиксами (`🎯`, `🏋️`, `📋`, `✅`, `⚠️`, `🔄`, `🚨`, `💥`) для быстрого считывания степа в терминале.
 - **Импорты**: `@/` для внутрипроектных модулей, относительные пути только внутри `src/*`.
-- **Нейминг агентов**: `ПРОМПТ_В_ВЕРХНЕМ_РЕГИСТРЕ` (`COACH_PROMPT`, `REVIEWER_PROMPT`) + функция `ask*`. 
+- **Нейминг агентов**: функция `ask*`. Промпты — файлы в `prompts/<имя>.<версия>.md`. Активные версии задаются в `promptVersions.ts` (`ACTIVE_PROMPTS`). 
 - **Валидация ответа LLM**: zod-схема (`ReviewSchema`), JSON вытаскивается из markdown-обёртки, одна попытка ретрая.
 - **UI**: shadcn/ui + `lucide-react` иконки; состояния страницы: `idle | running | result`.
 
@@ -60,14 +68,15 @@ docs/PROMPT.md                # постановка задачи для пор�
 
 ```
 POST /api/agent/run { "task": "..." }
-  → runHealthAgent(task)
+  → runHealthAgent(task, maxRounds = 3)
       1. Предфильтр (regex): медицинские запросы блокируются ДО вызова LLM
-      2. Цикл до 3 раундов: askCoach → askReviewer
+      2. Загрузка активных промптов (promptVersions)
+      3. Цикл до maxRounds раундов: askCoach → askReviewer
          - approve               → сохранить в data/output.md, вернуть
          - revise                → передать issues коучу для ревизии
          - needs_human_professional → остановиться сразу
-      3. Лимит раундов → сохранить последнюю версию как есть
-  → { plan, review: { verdict, score, issues }, rounds }
+      4. Лимит раундов → сохранить последнюю версию как есть
+  → { plan, review, rounds: [{ round, plan, review }], finalScore, improved, promptVersions, durationMs }
 ```
 
 Ответы: `approve | revise | needs_human_professional`, `score` — 0–10.

@@ -1,36 +1,31 @@
 ## Контекст
 
-В репозитории уже есть рабочий локальный агент: index.ts (Health Coach Agent + Safety Reviewer Agent с revision loop до 3 раундов, оркестрация в коде), profile.md, log.md, output.md.
+В репозитории Next.js-приложение: страница с формой (app/page.tsx), POST /api/agent/run, агенты src/agents/healthCoach.ts и src/agents/safetyReviewer.ts, loop в src/harness/runHealthAgent.ts, данные в data/\*.md. Loop: коуч → ревьюер (JSON verdict/score/issues через Zod) → до 3 ревизий.
 
 ## Задача
 
-Преврати CLI-скрипт в простое Next.js-приложение, ничего не меняя в логике агентов.
+Преврати runHealthAgent из «скрипта с циклом» в настоящий harness — слой контроля вокруг агента. Разбей на модули:
 
-## Целевая структура
+src/harness/ runHealthAgent.ts — оркестратор: собирает всё вместе, публичный API не меняется validateReview.ts — Zod-схема ревью + safe-parse с одним ретраем rounds.ts — состояние раундов: RoundState { round, plan, review }, история всех раундов score.ts — подсчёт итогового score (последний approve) и флага improved (вырос ли score между раундами) promptVersions.ts — загрузка промптов из файлов
 
-app/page.tsx — страница: textarea для задачи, кнопка Run Agent, блок результата app/api/agent/run/route.ts — POST-эндпоинт, вызывает harness src/agents/healthCoach.ts — агент-коуч (вынесен из index.ts) src/agents/safetyReviewer.ts — агент-ревьюер (вынесен из index.ts) src/harness/runHealthAgent.ts — функция runHealthAgent(task): весь loop из index.ts data/profile.md data/log.md data/output.md
-
-## Флоу
-
-Пользователь вводит задачу → POST /api/agent/run { task } → runHealthAgent → ответ { plan, review: { verdict, score, issues }, rounds } → UI показывает план и результат safety review.
+prompts/ healthCoach.v1.md safetyReviewer.v1.md
 
 ## Требования
 
-- Next.js App Router
-- UI показывает три состояния: idle / running (простой текст «Агент работает…») / result.
-- В блоке результата: финальный план, verdict, score, список issues, количество раундов.
-- Если verdict = needs_human_professional — показать заметное предупреждение «Этот запрос требует консультации специалиста», план не показывать.
-- Рефакторинг = перенос кода, не переписывание: промпты и логика loop остаются идентичными V0.
+- Промпты агентов переезжают из кода в prompts/\*.v1.md. promptVersions.ts читает файл по имени и версии; активная версия задаётся константой ACTIVE_PROMPTS = { coach: "v1", reviewer: "v1" }.
+- runHealthAgent возвращает расширенный результат: { plan, review, rounds: RoundState[], finalScore, promptVersions, durationMs }.
+- maxRounds — параметр функции с дефолтом 3.
+- API-роут и UI дополняются: показать durationMs, версии промптов и историю раундов (свёрнутый список: round N — verdict — score).
+- Каждый модуль — одна ответственность, без общих utils-свалок.
 
 ## Запрещено
 
-- Никакого стриминга, чата, истории сообщений — одна задача, один ответ.
-- Никакой авторизации, БД, состояния между запросами.
-- Не добавлять новые возможности агентам.
-- Не создавать файлы и папки сверх целевой структуры.
-- Не пиши тесты и не используй TDD
+- Не сохранять ничего на диск, кроме output.md (персистентность трейсов — не сейчас).
+- Никаких evals, replay, БД, внешних сервисов.
+- Не менять поведение агентов и тексты промптов — только перенос в файлы.
+- Не пиши тесты и tdd
 
 ## Definition of Done
 
-- `npm run dev`, ввод задачи в UI, полный цикл работает, output.md обновляется.
-- Старый index.ts удалён или превращён в тонкий CLI-враппер над runHealthAgent (одно из двух, выбери и актуализируй README.md).
+- Полный цикл работает как раньше, но результат содержит rounds, finalScore, promptVersions, durationMs.
+- Создание healthCoach.v2.md и смена ACTIVE_PROMPTS меняет поведение без правок кода.

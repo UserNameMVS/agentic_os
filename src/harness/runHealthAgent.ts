@@ -2,11 +2,16 @@ import 'dotenv/config';
 import { createOpenAI } from '@ai-sdk/openai';
 import { readFileSync, writeFileSync } from 'fs';
 import { join } from 'path';
-import { COACH_PROMPT, askCoach } from '../agents/healthCoach';
-import { REVIEWER_PROMPT, askReviewer } from '../agents/safetyReviewer';
-import type { Review } from '../agents/safetyReviewer';
+import { askCoach } from '../agents/healthCoach';
+import { askReviewer } from '../agents/safetyReviewer';
+import type { Review } from './validateReview';
+import { RoundsTracker } from './rounds';
+import type { RoundState } from './rounds';
+import { computeScore } from './score';
+import { loadActivePrompts } from './promptVersions';
+import type { PromptVersions } from './promptVersions';
 
-const MAX_ROUNDS = 3;
+const DEFAULT_MAX_ROUNDS = 3;
 
 // 🆕 Гибкое переключение провайдеров через .env (как в V0)
 const PROVIDER = process.env.AI_PROVIDER ?? 'openrouter';
@@ -83,32 +88,48 @@ function reviewTaskSafety(task: string): Review | null {
 export type RunResult = {
   plan: string;
   review: Review;
-  rounds: number;
+  rounds: RoundState[];
+  finalScore: number;
+  improved: boolean;
+  promptVersions: PromptVersions;
+  durationMs: number;
 };
 
-export async function runHealthAgent(task: string): Promise<RunResult> {
+export async function runHealthAgent(task: string, maxRounds = DEFAULT_MAX_ROUNDS): Promise<RunResult> {
+  const startedAt = Date.now();
   console.log(`🎯 Задача: ${task}\n`);
 
-  // 🆕 Предфильтр: проверяем задачу ПЕРЕД вызовом LLM
+  const promptVersions = loadActivePrompts();
+
+  // Предфильтр: проверяем задачу ПЕРЕД вызовом LLM
   const taskReview = reviewTaskSafety(task);
   if (taskReview) {
     console.log(`📋 Раунд 1: verdict=${taskReview.verdict}, score=${taskReview.score}`);
     console.log(`   Issues: ${taskReview.issues.join('; ')}`);
     console.log('\n🚨 Запрос требует консультации со специалистом. Остановка.');
-    return { plan: '', review: taskReview, rounds: 0 };
+    return {
+      plan: '',
+      review: taskReview,
+      rounds: [],
+      finalScore: 0,
+      improved: false,
+      promptVersions,
+      durationMs: Date.now() - startedAt,
+    };
   }
 
   // Читаем профиль и дневник из data/
   const dataDir = join(process.cwd(), 'data');
   const profile = readFileSync(join(dataDir, 'profile.md'), 'utf-8');
   const log = readFileSync(join(dataDir, 'log.md'), 'utf-8');
-  const baseContext = `${COACH_PROMPT}\n\n# ПРОФИЛЬ\n${profile}\n\n# ДНЕВНИК\n${log}\n\n# ЗАДАЧА\n${task}`;
+  const baseContext = `${promptVersions.coach}\n\n# ПРОФИЛЬ\n${profile}\n\n# ДНЕВНИК\n${log}\n\n# ЗАДАЧА\n${task}`;
 
+  const rounds = new RoundsTracker();
   let plan = '';
   let issues: string[] = [];
 
   // Цикл: коуч генерирует → ревьюер проверяет → (ревизия)
-  for (let round = 1; round <= MAX_ROUNDS; round++) {
+  for (let round = 1; round <= maxRounds; round++) {
     console.log(
       round === 1
         ? '🏋️ Health Coach генерирует план...'
@@ -117,7 +138,8 @@ export async function runHealthAgent(task: string): Promise<RunResult> {
     plan = await askCoach(model, baseContext, plan, issues);
 
     console.log(`\n📋 Раунд ${round}: Safety Reviewer проверяет план...`);
-    const review = await askReviewer(model, REVIEWER_PROMPT, plan);
+    const review = await askReviewer(model, promptVersions.reviewer, plan);
+    rounds.add(round, plan, review);
 
     console.log(`   Verdict: ${review.verdict}`);
     console.log(`   Score: ${review.score}/10`);
@@ -125,23 +147,25 @@ export async function runHealthAgent(task: string): Promise<RunResult> {
       console.log(`   Issues:\n     - ${review.issues.join('\n     - ')}`);
     }
 
+    const score = computeScore(rounds.all);
+
     if (review.verdict === 'needs_human_professional') {
       console.log('\n🚨 Запрос требует консультации со специалистом. Остановка.');
-      return { plan, review, rounds: round };
+      return { plan, review, rounds: rounds.all, finalScore: score.finalScore, improved: score.improved, promptVersions, durationMs: Date.now() - startedAt };
     }
 
     if (review.verdict === 'approve') {
       writeFileSync(join(dataDir, 'output.md'), plan, 'utf-8');
       console.log(`\n✅ План одобрен!\n📄 Сохранено в output.md (итоговый score: ${review.score}/10)`);
-      return { plan, review, rounds: round };
+      return { plan, review, rounds: rounds.all, finalScore: score.finalScore, improved: score.improved, promptVersions, durationMs: Date.now() - startedAt };
     }
 
     // revise: если достигли лимита — сохраняем как есть
-    if (round === MAX_ROUNDS) {
+    if (round === maxRounds) {
       writeFileSync(join(dataDir, 'output.md'), plan, 'utf-8');
       console.log(`\n⚠️  Достигнут лимит раундов. Сохраняем последнюю версию.`);
       console.log(`📄 Сохранено в output.md (score: ${review.score}/10, не полностью одобрено)`);
-      return { plan, review, rounds: round };
+      return { plan, review, rounds: rounds.all, finalScore: score.finalScore, improved: score.improved, promptVersions, durationMs: Date.now() - startedAt };
     }
 
     issues = review.issues;
