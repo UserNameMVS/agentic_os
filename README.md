@@ -29,7 +29,14 @@ npm run dev
     "score": 8,
     "issues": ["…"]
   },
-  "rounds": 2
+  "rounds": [
+    { "round": 1, "plan": "…", "review": { "verdict": "revise", "score": 6, "issues": ["…"] } },
+    { "round": 2, "plan": "…", "review": { "verdict": "approve", "score": 8, "issues": [] } }
+  ],
+  "finalScore": 8,
+  "improved": true,
+  "promptVersions": { "coach": "v1", "reviewer": "v1" },
+  "durationMs": 12345
 }
 ```
 
@@ -37,7 +44,7 @@ npm run dev
 
 - **idle** — textarea + кнопка Run Agent;
 - **running** — текст «Агент работает…»;
-- **result** — финальный план, verdict, score, список issues, количество раундов.
+- **result** — финальный план, verdict, score, список issues, количество раундов, итоговый score, время выполнения, свёрнутая история раундов (каждый раунд: номер — verdict — score).
 
 Если `verdict = needs_human_professional`, показывается заметное предупреждение **«Этот запрос требует консультации специалиста»**, план не отображается.
 
@@ -46,32 +53,43 @@ npm run dev
 ```
 User Input (task)
     ↓ POST /api/agent/run { task }
-runHealthAgent(task)
+runHealthAgent(task, maxRounds = 3)
     ├── Предфильтр (regex) ──► блокирует медицинские запросы до вызова LLM
+    ├── promptVersions ──► загрузка активных промптов из prompts/*.md
     ├── Health Coach ──► генерирует план
-    ├── Safety Reviewer ──► проверяет безопасность
-    └── approve / revise (до 3 раундов) / needs_human_professional
+    ├── Safety Reviewer ──► проверяет безопасность (Zod + один ретрай)
+    └── approve / revise (до maxRounds раундов) / needs_human_professional
         ↓
-Ответ { plan, review, rounds } → UI (данные также пишутся в data/output.md)
+Ответ { plan, review, rounds, finalScore, improved, promptVersions, durationMs }
+    → UI (данные также пишутся в data/output.md)
 ```
 
 ## Структура
 
 ```
 app/
-  page.tsx                    # UI: textarea + Run Agent + блок результата
-  page.module.css            # стили страницы
-  api/agent/run/route.ts     # POST-эндпоинт, вызывает harness
-  layout.tsx                 # корневой layout (App Router)
+  page.tsx                    # UI: textarea + Run Agent + блок результата (клиентский компонент)
+  api/agent/run/route.ts      # POST-эндпоинт, вызывает runHealthAgent
+  layout.tsx                  # корневой layout (App Router)
 src/
-  agents/healthCoach.ts      # агент-коуч: промпт + askCoach()
-  agents/safetyReviewer.ts   # агент-ревьюер: промпт, JSON-схема, askReviewer()
-  harness/runHealthAgent.ts  # runHealthAgent(task): весь loop, провайдеры, предфильтр
+  agents/healthCoach.ts       # askCoach(model, baseContext, previousPlan, issues) — промпт из prompts/
+  agents/safetyReviewer.ts    # askReviewer(model, reviewerPrompt, plan) — промпт из prompts/
+  harness/runHealthAgent.ts   # runHealthAgent(task, maxRounds=3): оркестратор, провайдеры, предфильтр
+  harness/validateReview.ts   # ReviewSchema (zod) + parseReview + safeReviewWithRetry (один ретрай)
+  harness/rounds.ts           # RoundState { round, plan, review } + история раундов (RoundsTracker)
+  harness/score.ts            # computeScore: итоговый score (последний approve) + флаг improved
+  harness/promptVersions.ts   # загрузка промптов; ACTIVE_PROMPTS = { coach: 'v1', reviewer: 'v1' }
+prompts/
+  healthCoach.v1.md           # системный промпт Health Coach (активная v1)
+  healthCoach.v2.md           # пример смены версии без правок кода
+  safetyReviewer.v1.md        # системный промпт Safety Reviewer
 data/
-  profile.md                 # профиль пользователя
-  log.md                     # дневник (сон, еда, тренировки)
-  output.md                  # последний сгенерированный план
+  profile.md                  # профиль пользователя
+  log.md                      # дневник (сон, еда, тренировки)
+  output.md                   # записывается финальный план (и при approve, и при лимите раундов)
 ```
+
+> **Версии промптов.** Активные версии задаются в `src/harness/promptVersions.ts` (`ACTIVE_PROMPTS = { coach: 'v1', reviewer: 'v1' }`). Создание нового файла `prompts/<имя>.v2.md` и смена версии в `ACTIVE_PROMPTS` меняет поведение агентов без правок кода и промптов.
 
 ## 🔄 Переключение провайдеров
 
