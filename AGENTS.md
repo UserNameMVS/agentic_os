@@ -1,0 +1,103 @@
+# AGENTS.md
+
+Руководство для AI-агентов и разработчиков, работающих в этом репозитории.
+
+## Проект
+
+**Wellness Agent v1** — Next.js-приложение (App Router) с двумя агентами:
+
+- **Health Coach** — генерирует wellness-план (питание, тренировки, восстановление, привычки).
+- **Safety Reviewer** — проверяет план на безопасность, возвращает вердикт.
+
+Цикл «коуч → ревьюер» повторяется до **3 раундов** (revise loop). Логика портирована из CLI V0 (`index.ts`) без изменений промптов и цикла — это принципиальное требование.
+
+Стек: Next.js 16, React 19, TypeScript (strict), Tailwind CSS 4, shadcn/ui, AI SDK v7 (`ai`, `@ai-sdk/openai`), zod.
+
+## Команды
+
+```bash
+npm install        # установка зависимостей
+npm run dev        # dev-сервер на http://localhost:3000
+npm run build      # продакшен-сборка
+npm start          # запуск собранного приложения
+```
+
+Тестов и линтера в проекте нет. Ошибки замечаются через `next build` / `tsc`.
+
+## Структура
+
+```
+app/
+  page.tsx                    # UI: textarea + Run Agent + результат (клиентский компонент)
+  layout.tsx                  # корневой layout
+  globals.css                 # Tailwind
+  api/agent/run/route.ts      # POST /api/agent/run → вызывает runHealthAgent
+components/ui/                # shadcn/ui примитивы (button, card, alert, badge, ...)
+lib/utils.ts                  # cn() — merge классов (clsx + tailwind-merge)
+src/
+  agents/healthCoach.ts       # COACH_PROMPT + askCoach(model, baseContext, previousPlan, issues)
+  agents/safetyReviewer.ts    # REVIEWER_PROMPT + ReviewSchema(zod) + askReviewer(model, ...)
+  harness/runHealthAgent.ts   # runHealthAgent(task): весь loop, провайдеры, предфильтр
+data/
+  profile.md                  # профиль пользователя (читается агентом на каждый запуск)
+  log.md                      # дневник (сон, еда, тренировки)
+  output.md                   # записывается финальный план (и при approve, и при лимите раундов)
+docs/PROMPT.md                # постановка задачи для портирования V0 → Next.js
+```
+
+Путь-алиас: `@/*` → корень проекта (см. `tsconfig.json`).
+
+## Конвенции кода
+
+- **Язык**: комментарии, промпты, ошибки и логи — на русском. Единственное исключение — именование кода и UI-строки shadcn по умолчанию.
+- **Консольные логи**: с эмодзи-префиксами (`🎯`, `🏋️`, `📋`, `✅`, `⚠️`, `🔄`, `🚨`, `💥`) для быстрого считывания степа в терминале.
+- **Импорты**: `@/` для внутрипроектных модулей, относительные пути только внутри `src/*`.
+- **Нейминг агентов**: `ПРОМПТ_В_ВЕРХНЕМ_РЕГИСТРЕ` (`COACH_PROMPT`, `REVIEWER_PROMPT`) + функция `ask*`. 
+- **Валидация ответа LLM**: zod-схема (`ReviewSchema`), JSON вытаскивается из markdown-обёртки, одна попытка ретрая.
+- **UI**: shadcn/ui + `lucide-react` иконки; состояния страницы: `idle | running | result`.
+
+## Флоу запроса
+
+```
+POST /api/agent/run { "task": "..." }
+  → runHealthAgent(task)
+      1. Предфильтр (regex): медицинские запросы блокируются ДО вызова LLM
+      2. Цикл до 3 раундов: askCoach → askReviewer
+         - approve               → сохранить в data/output.md, вернуть
+         - revise                → передать issues коучу для ревизии
+         - needs_human_professional → остановиться сразу
+      3. Лимит раундов → сохранить последнюю версию как есть
+  → { plan, review: { verdict, score, issues }, rounds }
+```
+
+Ответы: `approve | revise | needs_human_professional`, `score` — 0–10.
+
+При `needs_human_professional` UI показывает предупреждение «Этот запрос требует консультации специалиста» и **не** отображает план.
+
+## Провайдеры LLM
+
+Переключение через `.env` — `AI_PROVIDER`:
+
+| Провайдер  | Ключ/модель в `.env`              |
+|------------|-----------------------------------|
+| openrouter | `OPENROUTER_API_KEY`, `OPENROUTER_MODEL` |
+| groq       | `GROQ_API_KEY`, `GROQ_MODEL`      |
+| together   | `TOGETHER_API_KEY`, `TOGETHER_MODEL` |
+| anthropic  | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` |
+| ollama     | `OLLAMA_MODEL` (localhost:11434)  |
+
+Модель создаётся один раз на уровне модуля в `runHealthAgent.ts`. Дефолт — `openrouter`.
+
+## Границы продукта (важно!)
+
+- **Это НЕ медицинский продукт.** Агенты не ставят диагнозы, не назначают лекарства и БАДы с дозировками.
+- Питание, тренировки, сон и привычки — wellness-сфера, это НЕ медицина; это блокировать не нужно.
+- Учёт ограничений из профиля («травма плеча», «непереносимость лактозы») — корректная настройка плана, а не медицинский совет.
+- Не расширять функциональность агентов без явной задачи: нет стриминга, чата, истории, БД, авторизации и состояния между запросами.
+- Промпты и цикл агентов должны оставаться стабильными — меняй их только целенаправленно.
+- `.env` содержит ключи и **не** коммитится (в .gitignore). Не выводи содержимое секретов в логи/ответы.
+
+## Рабочий процесс
+
+- Основная ветка разработки — `v1` (портирование CLI → Next.js), `main` — история V0.
+- Результат работы проверяется через `npm run build` (сборка ловит TS-ошибки).
