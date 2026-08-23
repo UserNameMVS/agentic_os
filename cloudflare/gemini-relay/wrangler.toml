@@ -1,0 +1,8 @@
+name = "gemini-relay"
+main = "src/index.js"
+compatibility_date = "2026-08-01"
+
+# Секрет RELAY_TOKEN НЕ задаётся в этом файле (файл коммитится).
+# После деплоя выполни один раз:
+#   npx wrangler secret put RELAY_TOKEN
+# и продублируй то же значение в .env проекта (см. README).

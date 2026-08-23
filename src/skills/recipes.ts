@@ -19,7 +19,7 @@ export const listFavoriteRecipesTool = tool({
     'либо когда пользователь просит «по любимым рецептам», «что приготовить».',
     'Параметров нет.',
   ].join(' '),
-  parameters: z.object({}),
-  strict: true,
+  // Опциональный параметр-заглушка — см. комментарий в skills/profile.ts.
+  parameters: z.object({ detail: z.string().optional() }),
   execute: () => listFavoriteRecipes(),
 });

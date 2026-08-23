@@ -21,7 +21,10 @@ export const getProfileTool = tool({
     'Вызови ПЕРЕД составлением плана, чтобы учесть индивидуальные особенности.',
     'Параметров нет.',
   ].join(' '),
-  parameters: z.object({}),
-  strict: true,
+  // Опциональный параметр-заглушка: сериализатор @openai/agents для пустого
+  // z.object({}) выдаёт {"required":[]} без "properties", и Groq отклоняет
+  // такую схему инструмента как невалидную (400). Опциональное поле добавляет
+  // "properties" в схему, не меняя интерфейс вызова.
+  parameters: z.object({ detail: z.string().optional() }),
   execute: () => getProfile(),
 });

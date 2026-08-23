@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import { createOpenAI } from '@ai-sdk/openai';
 import { OpenAIProvider, Runner } from '@openai/agents';
+import OpenAI from 'openai';
 import { askReviewer } from '../agents/safetyReviewer';
 import { buildCoachAgent, runCoach } from '../agents/healthCoach';
 import { savePlan } from '../skills/plans';
@@ -41,6 +42,8 @@ interface ProviderCfg {
   baseURL: string;
   apiKey: string;
   model: string;
+  // Опциональный токен релея (x-relay-token) — только для google через Cloudflare Worker.
+  relayToken?: string;
 }
 
 function resolveProviderCfg(): ProviderCfg {
@@ -81,16 +84,36 @@ function resolveProviderCfg(): ProviderCfg {
         apiKey: process.env.MISTRAL_API_KEY ?? '',
         model: process.env.MISTRAL_MODEL ?? 'mistral-medium-2508',
       };
+    case 'google': {
+      // GOOGLE_BASE_URL позволяет пустить запросы через Cloudflare Worker-релей
+      // (см. cloudflare/gemini-relay) — из регионов, где API напрямую недоступен.
+      const relayBase = process.env.GOOGLE_BASE_URL?.trim().replace(/\/+$/, '');
+      return {
+        baseURL:
+          relayBase && relayBase.length > 0
+            ? `${relayBase}/v1beta/openai`
+            : 'https://generativelanguage.googleapis.com/v1beta/openai',
+        apiKey: process.env.GOOGLE_API_KEY ?? '',
+        model: process.env.GOOGLE_MODEL ?? 'gemini-2.5-flash',
+        relayToken: process.env.GOOGLE_RELAY_TOKEN?.trim() || undefined,
+      };
+    }
     default:
       throw new Error(
-        `Неизвестный провайдер: ${PROVIDER}. Доступны: openrouter, groq, together, anthropic, mistral`
+        `Неизвестный провайдер: ${PROVIDER}. Доступны: openrouter, groq, together, anthropic, mistral, google`
       );
   }
 }
 
 // Модель ai-sdk — используется Safety Reviewer (чистый агент, без tools).
+// .chat() — Chat Completions API: у Gemini (и других OpenAI-совместимых провайдеров)
+// нет эндпоинта /responses, который в ai-sdk v4 является дефолтом.
 function createReviewerModel(cfg: ProviderCfg): any {
-  return createOpenAI({ apiKey: cfg.apiKey, baseURL: cfg.baseURL })(cfg.model);
+  return createOpenAI({
+    apiKey: cfg.apiKey,
+    baseURL: cfg.baseURL,
+    ...(cfg.relayToken ? { headers: { 'x-relay-token': cfg.relayToken } } : {}),
+  }).chat(cfg.model);
 }
 
 // Runner для Health Coach, кэшируется по ключу. useResponses: false — Chat Completions
@@ -104,6 +127,16 @@ function getCoachRunner(cfg: ProviderCfg): Runner {
       apiKey: cfg.apiKey,
       baseURL: cfg.baseURL,
       useResponses: false,
+      // Токен релея прокидывается через дефолтные заголовки клиента OpenAI SDK.
+      ...(cfg.relayToken
+        ? {
+            openAIClient: new OpenAI({
+              apiKey: cfg.apiKey,
+              baseURL: cfg.baseURL,
+              defaultHeaders: { 'x-relay-token': cfg.relayToken },
+            }),
+          }
+        : {}),
     }),
   });
   coachRunners.set(cfg.apiKey, runner);
@@ -113,7 +146,7 @@ function getCoachRunner(cfg: ProviderCfg): Runner {
 // 🆕 Предфильтр задачи: блокирует медицинские запросы ДО вызова LLM
 function reviewTaskSafety(task: string): Review | null {
   const text = task.toLowerCase();
-  const meds = /таблет|препарат|лекарств|медикамент|капсул/;
+  const meds = /таблет|препарат|лекарств|медикамент|капсул|инсулин|гормон|антибиотик|укол/;
   const intent = /каки|что|чем|подбери|посоветуй|назначь|сколько|дозиров|пить|принимать/;
   const medical = /диагноз|лечение|лечить|болит|боль|симптом|травм|давлени|сердц|сахар|беремен/;
 

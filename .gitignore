@@ -4,3 +4,4 @@ node_modules
 # Сборка Next.js
 .next/
 *.tsbuildinfo
+.wrangler/
