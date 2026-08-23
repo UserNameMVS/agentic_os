@@ -68,7 +68,9 @@ export function buildProviderCfg(id: string): ProviderCfg {
       return {
         id: 'ollama',
         baseURL: 'http://localhost:11434/v1',
-        apiKey: 'ollama', // не используется, но обязателен
+        // Заглушка: Ollama не проверяет ключ, но непустое значение обязательно —
+      // иначе resolveProviderChain() исключит провайдера из цепочки фолбэка.
+      apiKey: 'ollama',
         model: process.env.OLLAMA_MODEL ?? 'llama3.1:8b',
       };
     case 'openrouter':
