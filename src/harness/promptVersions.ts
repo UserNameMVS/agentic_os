@@ -4,8 +4,10 @@ import { readFileSync } from 'fs';
 import { join } from 'path';
 
 // Активные версии промптов. Смена значения подключает файл *.vX.md без правок кода.
+// coach: v2 — Health Coach работает через инструменты (function calling) и сам решает,
+// какие данные ему нужны (профиль, дневник, рецепты и т.д.).
 export const ACTIVE_PROMPTS = {
-  coach: 'v1',
+  coach: 'v2',
   reviewer: 'v1',
 } as const;
 

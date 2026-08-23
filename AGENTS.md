@@ -35,13 +35,20 @@ app/
 components/ui/                # shadcn/ui примитивы (button, card, alert, badge, ...)
 lib/utils.ts                  # cn() — merge классов (clsx + tailwind-merge)
 src/
-  agents/healthCoach.ts       # askCoach(model, baseContext, previousPlan, issues) — промпт из prompts/
-  agents/safetyReviewer.ts     # askReviewer(model, reviewerPrompt, plan) — промпт из prompts/
-  harness/runHealthAgent.ts    # runHealthAgent(task, maxRounds=3): оркестратор, провайдеры, предфильтр
-  harness/validateReview.ts    # ReviewSchema (zod) + parseReview + safeReviewWithRetry (один ретрай)
-  harness/rounds.ts            # RoundState { round, plan, review } + история раундов (RoundsTracker)
-  harness/score.ts             # computeScore: итоговый score (последний approve) + флаг improved
-  harness/promptVersions.ts    # загрузка промптов; ACTIVE_PROMPTS = { coach: 'v1', reviewer: 'v1' }
+  agents/healthCoach.ts       # Health Coach на OpenAI Agents SDK: buildCoachAgent + runCoach (tools)
+  agents/safetyReviewer.ts    # askReviewer — «чистый» агент, ТОЛЬКО текст плана на вход, без tools
+  harness/runHealthAgent.ts   # runHealthAgent(task, maxRounds=3): оркестратор, провайдеры, предфильтр
+  harness/validateReview.ts   # ReviewSchema (zod) + parseReview + safeReviewWithRetry (один ретрай)
+  harness/rounds.ts           # RoundState { round, plan, review } + история раундов (RoundsTracker)
+  harness/score.ts            # computeScore: итоговый score (последний approve) + флаг improved
+  harness/promptVersions.ts   # загрузка промптов; ACTIVE_PROMPTS = { coach: 'v2', reviewer: 'v1' }
+  skills/                    # инструменты Health Coach: profile, logs, plans, shopping, workouts, recipes
+    profile.ts                # getProfile + getProfileTool (читает data/profile.md)
+    logs.ts                   # getRecentLog(days) + getRecentLogTool (последние N дней из data/log.md)
+    plans.ts                  # savePlan(markdown) — вызывает только harness после approve, не tool
+    shopping.ts               # generateShoppingList(plan) + tool (пишет data/shopping.md)
+    workouts.ts               # suggestWorkoutTemplate(goal) + tool (захардкоженные шаблоны)
+    recipes.ts                # listFavoriteRecipes + tool (читает data/recipes.md)
 prompts/
   healthCoach.v1.md             # системный промпт Health Coach (активная v1)
   healthCoach.v2.md            # пример смены версии без правок кода
@@ -60,7 +67,7 @@ docs/PROMPT.md                # постановка задачи для пор�
 - **Язык**: комментарии, промпты, ошибки и логи — на русском. Единственное исключение — именование кода и UI-строки shadcn по умолчанию.
 - **Консольные логи**: с эмодзи-префиксами (`🎯`, `🏋️`, `📋`, `✅`, `⚠️`, `🔄`, `🚨`, `💥`) для быстрого считывания степа в терминале.
 - **Импорты**: `@/` для внутрипроектных модулей, относительные пути только внутри `src/*`.
-- **Нейминг агентов**: функция `ask*`. Промпты — файлы в `prompts/<имя>.<версия>.md`. Активные версии задаются в `promptVersions.ts` (`ACTIVE_PROMPTS`). 
+- **Нейминг агентов**: функции работы с агентом — `build*Agent` (создание, Health Coach с tools) и `ask*` (запрос, Safety Reviewer). Промпты — файлы в `prompts/<имя>.<версия>.md`. Активные версии задаются в `promptVersions.ts` (`ACTIVE_PROMPTS`). 
 - **Валидация ответа LLM**: zod-схема (`ReviewSchema`), JSON вытаскивается из markdown-обёртки, одна попытка ретрая.
 - **UI**: shadcn/ui + `lucide-react` иконки; состояния страницы: `idle | running | result`.
 
@@ -71,15 +78,18 @@ POST /api/agent/run { "task": "..." }
   → runHealthAgent(task, maxRounds = 3)
       1. Предфильтр (regex): медицинские запросы блокируются ДО вызова LLM
       2. Загрузка активных промптов (promptVersions)
-      3. Цикл до maxRounds раундов: askCoach → askReviewer
-         - approve               → сохранить в data/output.md, вернуть
+      3. Цикл до maxRounds раундов: runCoach (Health Coach c tools) → askReviewer
+         - Health Coach сам вызывает getProfile/getRecentLog/... через function calling
+         - approve               → savePlan в data/output.md (решает harness), вернуть
          - revise                → передать issues коучу для ревизии
          - needs_human_professional → остановиться сразу
       4. Лимит раундов → сохранить последнюю версию как есть
-  → { plan, review, rounds: [{ round, plan, review }], finalScore, improved, promptVersions, durationMs }
+  → { plan, review, rounds: [{ round, plan, review }], finalScore, improved, promptVersions, durationMs, toolCalls }
 ```
 
 Ответы: `approve | revise | needs_human_professional`, `score` — 0–10.
+
+`toolCalls` — имена инструментов Health Coach, вызванных за все раунды (в порядке вызова); UI показывает их в блоке «Что сделал агент».
 
 При `needs_human_professional` UI показывает предупреждение «Этот запрос требует консультации специалиста» и **не** отображает план.
 

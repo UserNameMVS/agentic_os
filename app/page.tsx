@@ -9,6 +9,7 @@ import {
   Loader2,
   ShieldCheck,
   Sparkles,
+  Wrench,
 } from 'lucide-react'
 import { FormEvent, useState } from 'react'
 
@@ -43,6 +44,7 @@ type AgentResult = {
   finalScore: number
   improved: boolean
   durationMs: number
+  toolCalls: string[]
 }
 
 type Status = 'idle' | 'running' | 'result'
@@ -222,21 +224,46 @@ export default function Home() {
               </AlertDescription>
             </Alert>
           ) : (
-            result.plan && (
-              <Card>
-                <CardHeader>
-                  <CardTitle className='flex items-center gap-2'>
-                    <Sparkles className='size-4 text-primary' aria-hidden='true' />
-                    План
-                  </CardTitle>
-                </CardHeader>
-                <CardContent>
-                  <pre className='whitespace-pre-wrap font-sans text-sm leading-relaxed text-foreground text-pretty'>
-                    {result.plan}
-                  </pre>
-                </CardContent>
-              </Card>
-            )
+            <div className='flex flex-col gap-6'>
+              {result.toolCalls.length > 0 && (
+                <Card>
+                  <CardHeader>
+                    <CardTitle className='flex items-center gap-2'>
+                      <Wrench className='size-4 text-primary' aria-hidden='true' />
+                      Что сделал агент
+                    </CardTitle>
+                    <CardDescription>
+                      Инструменты, которые Health Coach вызвал при составлении плана
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent>
+                    <ul className='flex flex-wrap gap-2'>
+                      {result.toolCalls.map((call, i) => (
+                        <li key={i}>
+                          <Badge variant='outline'>{call}</Badge>
+                        </li>
+                      ))}
+                    </ul>
+                  </CardContent>
+                </Card>
+              )}
+
+              {result.plan && (
+                <Card>
+                  <CardHeader>
+                    <CardTitle className='flex items-center gap-2'>
+                      <Sparkles className='size-4 text-primary' aria-hidden='true' />
+                      План
+                    </CardTitle>
+                  </CardHeader>
+                  <CardContent>
+                    <pre className='whitespace-pre-wrap font-sans text-sm leading-relaxed text-foreground text-pretty'>
+                      {result.plan}
+                    </pre>
+                  </CardContent>
+                </Card>
+              )}
+            </div>
           )}
 
           <Card className='lg:sticky lg:top-6'>
