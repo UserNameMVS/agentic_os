@@ -90,7 +90,7 @@ POST /api/agent/run { "task": "..." }
          - revise                → передать issues коучу для ревизии
          - needs_human_professional → остановиться сразу
       4. Лимит раундов → сохранить последнюю версию как есть
-  → { plan, review, rounds: [{ round, plan, review }], finalScore, improved, promptVersions, durationMs, toolCalls }
+  → { plan, review, rounds: [{ round, plan, review }], finalScore, improved, promptVersions, durationMs, toolCalls, providers: { coach, reviewer } }
 ```
 
 Ответы: `approve | revise | needs_human_professional`, `score` — 0–10.

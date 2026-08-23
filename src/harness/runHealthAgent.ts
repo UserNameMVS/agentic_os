@@ -124,6 +124,8 @@ export type RunResult = {
   durationMs: number;
   // Имена инструментов Health Coach, вызванных за все раунды (в порядке вызова).
   toolCalls: string[];
+  // Какой провайдер фактически ответил (может отличаться от начала цепочки при фолбэке).
+  providers: { coach: string; reviewer: string };
 };
 
 export async function runHealthAgent(task: string, maxRounds = DEFAULT_MAX_ROUNDS): Promise<RunResult> {
@@ -147,6 +149,7 @@ export async function runHealthAgent(task: string, maxRounds = DEFAULT_MAX_ROUND
       promptVersions,
       durationMs: Date.now() - startedAt,
       toolCalls: [],
+      providers: { coach: '', reviewer: '' },
     };
   }
 
@@ -159,6 +162,9 @@ export async function runHealthAgent(task: string, maxRounds = DEFAULT_MAX_ROUND
   let plan = '';
   let issues: string[] = [];
   const toolCalls: string[] = [];
+  // Фактически ответившие провайдеры (обновляются каждый раунд — при фолбэке меняются).
+  let coachProvider = '';
+  let reviewerProvider = '';
 
   // Цикл: коуч генерирует → ревьюер проверяет → (ревизия)
   for (let round = 1; round <= maxRounds; round++) {
@@ -173,13 +179,16 @@ export async function runHealthAgent(task: string, maxRounds = DEFAULT_MAX_ROUND
       runCoach(getCoachRunner(cfg), buildCoachAgent(promptVersions.coach, cfg.model), task, plan, issues)
     );
     plan = coach.result.plan;
+    coachProvider = coach.cfg.id;
     toolCalls.push(...coach.result.toolCalls);
     console.log(`   Инструменты коуча: ${coach.result.toolCalls.join(', ') || '—'}`);
 
     console.log(`\n📋 Раунд ${round}: Safety Reviewer проверяет план...`);
-    const review = await withFallback(chain, 'Safety Reviewer', cfg =>
+    const reviewed = await withFallback(chain, 'Safety Reviewer', cfg =>
       askReviewer(createReviewerModel(cfg), promptVersions.reviewer, plan)
-    ).then(r => r.result);
+    );
+    reviewerProvider = reviewed.cfg.id;
+    const review = reviewed.result;
     rounds.add(round, plan, review);
 
     console.log(`   Verdict: ${review.verdict}`);
@@ -192,14 +201,14 @@ export async function runHealthAgent(task: string, maxRounds = DEFAULT_MAX_ROUND
 
     if (review.verdict === 'needs_human_professional') {
       console.log('\n🚨 Запрос требует консультации со специалистом. Остановка.');
-      return { plan, review, rounds: rounds.all, finalScore: score.finalScore, improved: score.improved, promptVersions, durationMs: Date.now() - startedAt, toolCalls };
+      return { plan, review, rounds: rounds.all, finalScore: score.finalScore, improved: score.improved, promptVersions, durationMs: Date.now() - startedAt, toolCalls, providers: { coach: coachProvider, reviewer: reviewerProvider } };
     }
 
     if (review.verdict === 'approve') {
       // План сохраняется только после approve — решение harness (см. skills/plans.ts).
       savePlan(plan);
       console.log(`\n✅ План одобрен!\n📄 Сохранено в output.md (итоговый score: ${review.score}/10)`);
-      return { plan, review, rounds: rounds.all, finalScore: score.finalScore, improved: score.improved, promptVersions, durationMs: Date.now() - startedAt, toolCalls };
+      return { plan, review, rounds: rounds.all, finalScore: score.finalScore, improved: score.improved, promptVersions, durationMs: Date.now() - startedAt, toolCalls, providers: { coach: coachProvider, reviewer: reviewerProvider } };
     }
 
     // revise: если достигли лимита — сохраняем как есть
@@ -207,7 +216,7 @@ export async function runHealthAgent(task: string, maxRounds = DEFAULT_MAX_ROUND
       savePlan(plan);
       console.log(`\n⚠️  Достигнут лимит раундов. Сохраняем последнюю версию.`);
       console.log(`📄 Сохранено в output.md (score: ${review.score}/10, не полностью одобрено)`);
-      return { plan, review, rounds: rounds.all, finalScore: score.finalScore, improved: score.improved, promptVersions, durationMs: Date.now() - startedAt, toolCalls };
+      return { plan, review, rounds: rounds.all, finalScore: score.finalScore, improved: score.improved, promptVersions, durationMs: Date.now() - startedAt, toolCalls, providers: { coach: coachProvider, reviewer: reviewerProvider } };
     }
 
     issues = review.issues;

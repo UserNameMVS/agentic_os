@@ -45,6 +45,8 @@ type AgentResult = {
   improved: boolean
   durationMs: number
   toolCalls: string[]
+  // Фактически ответившие провайдеры (могут отличаться при фолбэке); '' если LLM не вызывался.
+  providers?: { coach: string; reviewer: string }
 }
 
 type Status = 'idle' | 'running' | 'result'
@@ -318,6 +320,17 @@ export default function Home() {
                     {(result.durationMs / 1000).toFixed(1)} с
                   </strong>
                 </p>
+                {result.providers && (result.providers.coach || result.providers.reviewer) && (
+                  <p className='flex items-center justify-between gap-3'>
+                    <span className='text-muted-foreground'>Провайдеры</span>
+                    <strong className='tabular-nums'>
+                      {result.providers.coach || '—'}
+                      {result.providers.reviewer && result.providers.reviewer !== result.providers.coach
+                        ? ` / ${result.providers.reviewer}`
+                        : ''}
+                    </strong>
+                  </p>
+                )}
               </div>
 
               <Separator />
