@@ -20,6 +20,8 @@ npm install        # установка зависимостей
 npm run dev        # dev-сервер на http://localhost:3000
 npm run build      # продакшен-сборка
 npm start          # запуск собранного приложения
+
+node scripts/browser-cases.mjs   # браузерные автотесты UI (нужен запущенный dev-сервер и доступные LLM)
 ```
 
 Тестов и линтера в проекте нет. Ошибки замечаются через `next build` / `tsc`.
@@ -37,7 +39,8 @@ lib/utils.ts                  # cn() — merge классов (clsx + tailwind-m
 src/
   agents/healthCoach.ts       # Health Coach на OpenAI Agents SDK: buildCoachAgent + runCoach (tools)
   agents/safetyReviewer.ts    # askReviewer — «чистый» агент, ТОЛЬКО текст плана на вход, без tools
-  harness/runHealthAgent.ts   # runHealthAgent(task, maxRounds=3): оркестратор, провайдеры, предфильтр
+  harness/runHealthAgent.ts   # runHealthAgent(task, maxRounds=3): оркестратор, предфильтр, фолбэк-вызовы LLM
+  harness/providers.ts        # реестр провайдеров + AI_FALLBACK_CHAIN (цепочка фолбэка, cooldown после 429)
   harness/validateReview.ts   # ReviewSchema (zod) + parseReview + safeReviewWithRetry (один ретрай)
   harness/rounds.ts           # RoundState { round, plan, review } + история раундов (RoundsTracker)
   harness/score.ts            # computeScore: итоговый score (последний approve) + флаг improved
@@ -58,6 +61,9 @@ data/
   log.md                      # дневник (сон, еда, тренировки)
   output.md                   # записывается финальный план (и при approve, и при лимите раундов)
 docs/PROMPT.md                # постановка задачи для портирования V0 → Next.js
+docs/MANUAL_UI_TESTS.md       # ручные сценарии тестирования UI (автоматизированы в scripts/)
+cloudflare/gemini-relay/      # Cloudflare Worker: релей к Google API для недоступных регионов
+scripts/browser-cases.mjs     # браузерные автотесты UI (Playwright) по docs/MANUAL_UI_TESTS.md
 ```
 
 Путь-алиас: `@/*` → корень проекта (см. `tsconfig.json`).
@@ -103,9 +109,15 @@ POST /api/agent/run { "task": "..." }
 | groq       | `GROQ_API_KEY`, `GROQ_MODEL`      |
 | together   | `TOGETHER_API_KEY`, `TOGETHER_MODEL` |
 | anthropic  | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` |
+| mistral    | `MISTRAL_API_KEY`, `MISTRAL_MODEL` |
+| google     | `GOOGLE_API_KEY`, `GOOGLE_MODEL`; опционально релей `GOOGLE_BASE_URL` (см. `cloudflare/gemini-relay/`) |
 | ollama     | `OLLAMA_MODEL` (localhost:11434)  |
 
-Модель создаётся один раз на уровне модуля в `runHealthAgent.ts`. Дефолт — `openrouter`.
+Дефолт — `openrouter`. Модель создаётся на уровне вызова (коуч и ревьюер могут работать на разных провайдерах цепочки).
+
+**Цепочка фолбэка** — `AI_FALLBACK_CHAIN="google,groq,mistral,ollama"`: при 429/5xx/сетевой ошибке/401+403 запрос уходит следующему провайдеру; после 429 провайдер получает cooldown 10 минут; провайдеры без ключей исключаются автоматически. Не задана → один провайдер из `AI_PROVIDER`. Реализация: `withFallback()` в `runHealthAgent.ts`, реестр — `src/harness/providers.ts` (модуль самодостаточен и переносим). Ошибки 400 (наши схемы) НЕ фолбэкатся — их нужно видеть.
+
+**Локальная аварийная модель:** ollama + `llama3.1:8b` (~5 ГБ RAM, полный цикл агента на CPU ~10 мин). Сервер ollama должен быть запущен.
 
 ## Границы продукта (важно!)
 
