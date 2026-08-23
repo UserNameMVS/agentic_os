@@ -11,99 +11,18 @@ import type { RoundState } from './rounds';
 import { computeScore } from './score';
 import { loadActivePrompts } from './promptVersions';
 import type { PromptVersions } from './promptVersions';
+import {
+  resolveProviderChain,
+  isCoolingDown,
+  cooldownRemainingSec,
+  markRateLimitCooldown,
+  isFallbackable,
+  isRateLimit,
+  shortErr,
+  type ProviderCfg,
+} from './providers';
 
 const DEFAULT_MAX_ROUNDS = 3;
-
-// 🆕 Гибкое переключение провайдеров через .env (как в V0)
-const PROVIDER = process.env.AI_PROVIDER ?? 'openrouter';
-
-const OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
-
-// Ключи openrouter, по которым ротируются запросы между запусками. Несколько ключей
-// снижают шанс упереться в лимит кредитов или in-flight бюджета отдельного ключа.
-// Первый — OPENROUTER_API_KEY, второй — OPENROUTER_API_KEY_2 (и так далее).
-const OPENROUTER_KEYS = [
-  process.env.OPENROUTER_API_KEY,
-  process.env.OPENROUTER_API_KEY_2,
-].filter((k): k is string => typeof k === 'string' && k.trim().length > 0);
-
-let openrouterKeyIndex = 0;
-
-// Возвращает следующий по кругу ключ openrouter. Если ключей не задано — пусто (провайдер отпадет в ошибку).
-function nextOpenRouterKey(): string {
-  if (OPENROUTER_KEYS.length === 0) return process.env.OPENROUTER_API_KEY ?? '';
-  const key = OPENROUTER_KEYS[openrouterKeyIndex % OPENROUTER_KEYS.length];
-  openrouterKeyIndex += 1;
-  return key;
-}
-
-// Настройки провайдера на текущий запрос. Для openrouter ключ выбирается ротацией.
-interface ProviderCfg {
-  baseURL: string;
-  apiKey: string;
-  model: string;
-  // Опциональный токен релея (x-relay-token) — только для google через Cloudflare Worker.
-  relayToken?: string;
-}
-
-function resolveProviderCfg(): ProviderCfg {
-  switch (PROVIDER) {
-    case 'groq':
-      return {
-        baseURL: 'https://api.groq.com/openai/v1',
-        apiKey: process.env.GROQ_API_KEY ?? '',
-        model: process.env.GROQ_MODEL ?? 'openai/gpt-oss-20b',
-      };
-    case 'together':
-      return {
-        baseURL: 'https://api.together.xyz/v1',
-        apiKey: process.env.TOGETHER_API_KEY ?? '',
-        model: process.env.TOGETHER_MODEL ?? 'meta-llama/Meta-Llama-3.1-70B-Instruct-Turbo',
-      };
-    case 'anthropic':
-      return {
-        baseURL: 'https://api.anthropic.com/v1',
-        apiKey: process.env.ANTHROPIC_API_KEY ?? '',
-        model: process.env.ANTHROPIC_MODEL ?? 'claude-3-5-sonnet-20241022',
-      };
-    case 'ollama':
-      return {
-        baseURL: 'http://localhost:11434/v1',
-        apiKey: 'ollama', // не используется, но обязателен
-        model: process.env.OLLAMA_MODEL ?? 'llama3.1:8b',
-      };
-    case 'openrouter':
-      return {
-        baseURL: OPENROUTER_BASE_URL,
-        apiKey: nextOpenRouterKey(),
-        model: process.env.OPENROUTER_MODEL ?? 'meta-llama/llama-3.1-70b-instruct',
-      };
-    case 'mistral':
-      return {
-        baseURL: process.env.MISTRAL_BASE_URL ?? 'https://api.mistral.ai/v1',
-        apiKey: process.env.MISTRAL_API_KEY ?? '',
-        model: process.env.MISTRAL_MODEL ?? 'mistral-medium-2508',
-      };
-    case 'google': {
-      // GOOGLE_BASE_URL позволяет пустить запросы через Cloudflare Worker-релей
-      // (см. cloudflare/gemini-relay) — из регионов, где API напрямую недоступен.
-      const relayBase = process.env.GOOGLE_BASE_URL?.trim().replace(/\/+$/, '');
-      return {
-        baseURL:
-          relayBase && relayBase.length > 0
-            ? `${relayBase}/v1beta/openai`
-            : 'https://generativelanguage.googleapis.com/v1beta/openai',
-        apiKey: process.env.GOOGLE_API_KEY ?? '',
-        model: process.env.GOOGLE_MODEL ?? 'gemini-2.5-flash',
-        relayToken: process.env.GOOGLE_RELAY_TOKEN?.trim() || undefined,
-      };
-    }
-    default:
-      throw new Error(
-        `Неизвестный провайдер: ${PROVIDER}. Доступны: openrouter, groq, together, anthropic, mistral, google`
-      );
-  }
-}
 
 // Модель ai-sdk — используется Safety Reviewer (чистый агент, без tools).
 // .chat() — Chat Completions API: у Gemini (и других OpenAI-совместимых провайдеров)
@@ -116,11 +35,12 @@ function createReviewerModel(cfg: ProviderCfg): any {
   }).chat(cfg.model);
 }
 
-// Runner для Health Coach, кэшируется по ключу. useResponses: false — Chat Completions
+// Runner для Health Coach, кэшируется по провайдеру. useResponses: false — Chat Completions
 // совместимый API, чтобы function calling работал на openrouter/groq/together/anthropic/ollama.
 const coachRunners = new Map<string, Runner>();
 function getCoachRunner(cfg: ProviderCfg): Runner {
-  const cached = coachRunners.get(cfg.apiKey);
+  const cacheKey = `${cfg.id}:${cfg.apiKey}`;
+  const cached = coachRunners.get(cacheKey);
   if (cached) return cached;
   const runner = new Runner({
     modelProvider: new OpenAIProvider({
@@ -139,8 +59,39 @@ function getCoachRunner(cfg: ProviderCfg): Runner {
         : {}),
     }),
   });
-  coachRunners.set(cfg.apiKey, runner);
+  coachRunners.set(cacheKey, runner);
   return runner;
+}
+
+// Вызов LLM с перебором цепочки провайдеров: при 429/5xx/сети/мёртвом ключе —
+// следующий из AI_FALLBACK_CHAIN. Ошибки 400 (наши схемы) пробрасываются сразу.
+async function withFallback<T>(
+  chain: ProviderCfg[],
+  label: string,
+  attempt: (cfg: ProviderCfg) => Promise<T>
+): Promise<{ result: T; cfg: ProviderCfg }> {
+  let lastErr: unknown;
+  for (const cfg of chain) {
+    if (isCoolingDown(cfg.id)) {
+      console.log(
+        `⏭️  ${label}: ${cfg.id} на cooldown ещё ${cooldownRemainingSec(cfg.id)} с — пропускаю`
+      );
+      continue;
+    }
+    // Лог хвоста ключа (последние 6 символов) — видно, какой ключ используется. Секрет не раскрывается.
+    console.log(`🔑 Провайдер: ${cfg.id}, модель: ${cfg.model}, ключ: …${cfg.apiKey.slice(-6)}`);
+    try {
+      return { result: await attempt(cfg), cfg };
+    } catch (err) {
+      if (!isFallbackable(err)) throw err;
+      if (isRateLimit(err)) markRateLimitCooldown(cfg.id);
+      console.log(`🔄 ${label}: ${cfg.id} недоступен (${shortErr(err)}) → пробую следующего`);
+      lastErr = err;
+    }
+  }
+  throw new Error(
+    `Все провайдеры цепочки недоступны для «${label}». Последняя ошибка: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`
+  );
 }
 
 // 🆕 Предфильтр задачи: блокирует медицинские запросы ДО вызова LLM
@@ -199,16 +150,10 @@ export async function runHealthAgent(task: string, maxRounds = DEFAULT_MAX_ROUND
     };
   }
 
-  // Конфигурация провайдера на текущий запрос (коуч и ревьюер используют один ключ).
-  const provider = resolveProviderCfg();
-  // Лог хвоста ключа (последние 6 символов) — видно, какой ключ из ротации используется.
-  console.log(`🔑 Провайдер: ${PROVIDER}, модель: ${provider.model}, ключ: …${provider.apiKey.slice(-6)}`);
-
-  // Агент коуча создаётся под запрос: системный промпт (v2) задаёт instructions,
-  // а данные (профиль, дневник, рецепты) коуч сам тянет через инструменты.
-  const coachAgent = buildCoachAgent(promptVersions.coach, provider.model);
-  const coachRunner = getCoachRunner(provider);
-  const reviewerModel = createReviewerModel(provider);
+  // Цепочка провайдеров для фолбэка (см. harness/providers.ts).
+  // AI_FALLBACK_CHAIN не задан → один провайдер из AI_PROVIDER (прежнее поведение).
+  const chain = resolveProviderChain();
+  console.log(`🔗 Цепочка фолбэка: ${chain.map(c => c.id).join(' → ')}`);
 
   const rounds = new RoundsTracker();
   let plan = '';
@@ -222,13 +167,19 @@ export async function runHealthAgent(task: string, maxRounds = DEFAULT_MAX_ROUND
         ? '🏋️ Health Coach генерирует план...'
         : '\n🔄 Отправляем замечания коучу для ревизии...'
     );
-    const coachResult = await runCoach(coachRunner, coachAgent, task, plan, issues);
-    plan = coachResult.plan;
-    toolCalls.push(...coachResult.toolCalls);
-    console.log(`   Инструменты коуча: ${coachResult.toolCalls.join(', ') || '—'}`);
+    // Агент коуча зависит от модели провайдера — создаётся внутри attempt:
+    // при фолбэке следующий провайдер получит агент под свою модель.
+    const coach = await withFallback(chain, 'Health Coach', cfg =>
+      runCoach(getCoachRunner(cfg), buildCoachAgent(promptVersions.coach, cfg.model), task, plan, issues)
+    );
+    plan = coach.result.plan;
+    toolCalls.push(...coach.result.toolCalls);
+    console.log(`   Инструменты коуча: ${coach.result.toolCalls.join(', ') || '—'}`);
 
     console.log(`\n📋 Раунд ${round}: Safety Reviewer проверяет план...`);
-    const review = await askReviewer(reviewerModel, promptVersions.reviewer, plan);
+    const review = await withFallback(chain, 'Safety Reviewer', cfg =>
+      askReviewer(createReviewerModel(cfg), promptVersions.reviewer, plan)
+    ).then(r => r.result);
     rounds.add(round, plan, review);
 
     console.log(`   Verdict: ${review.verdict}`);

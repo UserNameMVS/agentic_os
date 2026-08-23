@@ -1,0 +1,204 @@
+// Реестр LLM-провайдеров и цепочка фолбэка.
+// Одна ответственность: знать, КАК строится конфиг каждого провайдера и
+// В КАКОМ порядке их пробовать при исчерпании квоты/ошибках.
+// Модуль самодостаточен: не зависит от промптов, цикла агентов и UI,
+// поэтому переносится в другой проект копированием файла.
+
+export type ProviderId =
+  | 'openrouter'
+  | 'groq'
+  | 'together'
+  | 'anthropic'
+  | 'ollama'
+  | 'mistral'
+  | 'google';
+
+export interface ProviderCfg {
+  id: ProviderId;
+  baseURL: string;
+  apiKey: string;
+  model: string;
+  // Опциональный токен релея (x-relay-token) — только для google через Cloudflare Worker.
+  relayToken?: string;
+}
+
+const OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
+
+// Ключи openrouter, по которым ротируются запросы между запусками. Несколько ключей
+// снижают шанс упереться в лимит кредитов или in-flight бюджета отдельного ключа.
+const OPENROUTER_KEYS = [
+  process.env.OPENROUTER_API_KEY,
+  process.env.OPENROUTER_API_KEY_2,
+].filter((k): k is string => typeof k === 'string' && k.trim().length > 0);
+
+let openrouterKeyIndex = 0;
+
+function nextOpenRouterKey(): string {
+  if (OPENROUTER_KEYS.length === 0) return process.env.OPENROUTER_API_KEY ?? '';
+  const key = OPENROUTER_KEYS[openrouterKeyIndex % OPENROUTER_KEYS.length];
+  openrouterKeyIndex += 1;
+  return key;
+}
+
+// Строит конфиг провайдера по id. Кидает ошибку на неизвестном id.
+export function buildProviderCfg(id: string): ProviderCfg {
+  switch (id) {
+    case 'groq':
+      return {
+        id: 'groq',
+        baseURL: 'https://api.groq.com/openai/v1',
+        apiKey: process.env.GROQ_API_KEY ?? '',
+        model: process.env.GROQ_MODEL ?? 'openai/gpt-oss-20b',
+      };
+    case 'together':
+      return {
+        id: 'together',
+        baseURL: 'https://api.together.xyz/v1',
+        apiKey: process.env.TOGETHER_API_KEY ?? '',
+        model: process.env.TOGETHER_MODEL ?? 'meta-llama/Meta-Llama-3.1-70B-Instruct-Turbo',
+      };
+    case 'anthropic':
+      return {
+        id: 'anthropic',
+        baseURL: 'https://api.anthropic.com/v1',
+        apiKey: process.env.ANTHROPIC_API_KEY ?? '',
+        model: process.env.ANTHROPIC_MODEL ?? 'claude-3-5-sonnet-20241022',
+      };
+    case 'ollama':
+      return {
+        id: 'ollama',
+        baseURL: 'http://localhost:11434/v1',
+        apiKey: 'ollama', // не используется, но обязателен
+        model: process.env.OLLAMA_MODEL ?? 'llama3.1:8b',
+      };
+    case 'openrouter':
+      return {
+        id: 'openrouter',
+        baseURL: OPENROUTER_BASE_URL,
+        apiKey: nextOpenRouterKey(),
+        model: process.env.OPENROUTER_MODEL ?? 'meta-llama/llama-3.1-70b-instruct',
+      };
+    case 'mistral':
+      return {
+        id: 'mistral',
+        baseURL: process.env.MISTRAL_BASE_URL ?? 'https://api.mistral.ai/v1',
+        apiKey: process.env.MISTRAL_API_KEY ?? '',
+        model: process.env.MISTRAL_MODEL ?? 'mistral-medium-2508',
+      };
+    case 'google': {
+      // GOOGLE_BASE_URL позволяет пустить запросы через Cloudflare Worker-релей
+      // (см. cloudflare/gemini-relay) — из регионов, где API напрямую недоступен.
+      const relayBase = process.env.GOOGLE_BASE_URL?.trim().replace(/\/+$/, '');
+      return {
+        id: 'google',
+        baseURL:
+          relayBase && relayBase.length > 0
+            ? `${relayBase}/v1beta/openai`
+            : 'https://generativelanguage.googleapis.com/v1beta/openai',
+        apiKey: process.env.GOOGLE_API_KEY ?? '',
+        model: process.env.GOOGLE_MODEL ?? 'gemini-2.5-flash',
+        relayToken: process.env.GOOGLE_RELAY_TOKEN?.trim() || undefined,
+      };
+    }
+    default:
+      throw new Error(
+        `Неизвестный провайдер: ${id}. Доступны: openrouter, groq, together, anthropic, mistral, ollama, google`
+      );
+  }
+}
+
+// Цепочка провайдеров для фолбэка.
+// AI_FALLBACK_CHAIN="groq,google,mistral" — порядок перебора при ошибках.
+// Если не задана — цепочка из одного AI_PROVIDER (прежнее поведение, нулевой регресс).
+export function resolveProviderChain(): ProviderCfg[] {
+  const raw = process.env.AI_FALLBACK_CHAIN?.trim();
+  const ids = (
+    raw && raw.length > 0 ? raw.split(',') : [process.env.AI_PROVIDER ?? 'openrouter']
+  )
+    .map(s => s.trim().toLowerCase())
+    .filter(s => s.length > 0);
+
+  const chain: ProviderCfg[] = [];
+  const seen = new Set<string>();
+  for (const id of ids) {
+    if (seen.has(id)) continue; // дедуп: первый вхождение задаёт позицию
+    seen.add(id);
+    let cfg: ProviderCfg;
+    try {
+      cfg = buildProviderCfg(id);
+    } catch (e) {
+      console.warn(`⚠️  Цепочка: пропускаю неизвестного провайдера "${id}" (${String(e)})`);
+      continue;
+    }
+    if (!cfg.apiKey || cfg.apiKey.trim().length === 0) {
+      console.warn(`⚠️  Цепочка: у провайдера "${id}" нет ключа в .env — исключён из фолбэка`);
+      continue;
+    }
+    chain.push(cfg);
+  }
+
+  if (chain.length === 0) {
+    throw new Error('Цепочка провайдеров пуста: ни один провайдер не настроен (проверь .env)');
+  }
+  return chain;
+}
+
+// --- Cooldown после исчерпания квоты ---
+
+const COOLDOWN_MS = 10 * 60 * 1000; // 10 минут: покрывает поминутные лимиты и даёт остыть дневным
+const cooldowns = new Map<ProviderId, number>();
+
+export function isCoolingDown(id: ProviderId): boolean {
+  const until = cooldowns.get(id);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    cooldowns.delete(id);
+    return false;
+  }
+  return true;
+}
+
+export function cooldownRemainingSec(id: ProviderId): number {
+  const until = cooldowns.get(id);
+  return until ? Math.max(0, Math.ceil((until - Date.now()) / 1000)) : 0;
+}
+
+// Помечаем провайдера «остывающим» только при rate-limit (429):
+// сетевые сбои и мёртвые ключи не должны отправлять его в карантин.
+export function markRateLimitCooldown(id: ProviderId): void {
+  cooldowns.set(id, Date.now() + COOLDOWN_MS);
+}
+
+// Классификация ошибки: можно ли попробовать следующего провайдера.
+// Фолбэк — на временные проблемы (квота, 5xx, сеть) и мёртвую аутентификацию.
+// НЕ фолбэк — на 400 (наши ошибки: схема инструмента/запроса), их надо видеть и чинить.
+export function isFallbackable(err: unknown): boolean {
+  const status = (err as { statusCode?: number })?.statusCode;
+  if (typeof status === 'number') {
+    if (status === 429 || status === 401 || status === 403) return true;
+    if (status >= 500) return true;
+    return false;
+  }
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return (
+    /\b429\b|rate.?limit|too many requests|quota/.test(msg) ||
+    /\b40[13]\b|unauthorized|forbidden|invalid api key/.test(msg) ||
+    /\b5\d{2}\b|bad gateway|service unavailable|internal server error/.test(msg) ||
+    /fetch failed|econnrefused|etimedout|enotfound|socket hang up|terminated|network/.test(msg)
+  );
+}
+
+// Rate-limit отдельно: только он отправляет провайдера в cooldown.
+export function isRateLimit(err: unknown): boolean {
+  const status = (err as { statusCode?: number })?.statusCode;
+  if (typeof status === 'number') return status === 429;
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return /\b429\b|rate.?limit|too many requests|quota/.test(msg);
+}
+
+// Короткое описание ошибки для лога перехода (без стека и тела ответа).
+export function shortErr(err: unknown): string {
+  const status = (err as { statusCode?: number })?.statusCode;
+  const msg = err instanceof Error ? err.message.split('\n')[0] : String(err);
+  return typeof status === 'number' ? `HTTP ${status}` : msg.slice(0, 80);
+}
