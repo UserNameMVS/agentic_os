@@ -44,10 +44,10 @@ function getCoachRunner(cfg: ProviderCfg): Runner {
   if (cached) return cached;
   const runner = new Runner({
     modelProvider: new OpenAIProvider({
-      apiKey: cfg.apiKey,
-      baseURL: cfg.baseURL,
       useResponses: false,
       // Токен релея прокидывается через дефолтные заголовки клиента OpenAI SDK.
+      // ВАЖНО: apiKey/openAIClient взаимно исключают друг друга в OpenAIProvider —
+      // при релее все креды живут внутри openAIClient.
       ...(cfg.relayToken
         ? {
             openAIClient: new OpenAI({
@@ -56,7 +56,7 @@ function getCoachRunner(cfg: ProviderCfg): Runner {
               defaultHeaders: { 'x-relay-token': cfg.relayToken },
             }),
           }
-        : {}),
+        : { apiKey: cfg.apiKey, baseURL: cfg.baseURL }),
     }),
   });
   coachRunners.set(cacheKey, runner);
@@ -158,6 +158,22 @@ export async function runHealthAgent(task: string, maxRounds = DEFAULT_MAX_ROUND
   const chain = resolveProviderChain();
   console.log(`🔗 Цепочка фолбэка: ${chain.map(c => c.id).join(' → ')}`);
 
+  // Коуч вызывает инструменты (function calling) — ему нужны только провайдеры
+  // с supportsTools !== false (см. комментарий в harness/providers.ts).
+  // Ревьюер text-only — идёт по полной цепочке.
+  const coachChain = chain.filter(c => c.supportsTools !== false);
+  if (coachChain.length === 0) {
+    throw new Error(
+      'Для коуча не осталось провайдеров с поддержкой tools: ' +
+        chain.map(c => c.id).join(', ')
+    );
+  }
+  if (coachChain.length < chain.length) {
+    console.log(
+      `🛠️  Без tools для коуча: ${chain.filter(c => c.supportsTools === false).map(c => c.id).join(', ')}`
+    );
+  }
+
   const rounds = new RoundsTracker();
   let plan = '';
   let issues: string[] = [];
@@ -175,7 +191,7 @@ export async function runHealthAgent(task: string, maxRounds = DEFAULT_MAX_ROUND
     );
     // Агент коуча зависит от модели провайдера — создаётся внутри attempt:
     // при фолбэке следующий провайдер получит агент под свою модель.
-    const coach = await withFallback(chain, 'Health Coach', cfg =>
+    const coach = await withFallback(coachChain, 'Health Coach', cfg =>
       runCoach(getCoachRunner(cfg), buildCoachAgent(promptVersions.coach, cfg.model), task, plan, issues)
     );
     plan = coach.result.plan;

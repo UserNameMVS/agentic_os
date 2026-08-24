@@ -21,6 +21,11 @@ export interface ProviderCfg {
   model: string;
   // Опциональный токен релея (x-relay-token) — только для google через Cloudflare Worker.
   relayToken?: string;
+  // false = провайдер НЕ умеет tool calling коуча (@openai/agents сериализует
+  // tool-call ответы в формате, который провайдер отклоняет). Такой провайдер
+  // исключается из цепочки КОУЧА, но остаётся доступным текстовому ревьюеру.
+  // Сейчас помечен только mistral — подробности в docs/MANUAL_UI_TESTS.md §6.
+  supportsTools?: boolean;
 }
 
 const OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
@@ -97,6 +102,9 @@ export function buildProviderCfg(id: string): ProviderCfg {
         baseURL: process.env.MISTRAL_BASE_URL ?? 'https://api.mistral.ai/v1',
         apiKey: process.env.MISTRAL_API_KEY ?? '',
         model: process.env.MISTRAL_MODEL ?? 'mistral-medium-2508',
+        // Runner сериализует tool-call ответы в OpenAI-формате, который Mistral
+        // отклоняет с 422 «assistant.index». Ревьюеру (text-only) подходит.
+        supportsTools: false,
       };
     case 'google': {
       // GOOGLE_BASE_URL позволяет пустить запросы через Cloudflare Worker-релей

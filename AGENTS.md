@@ -111,12 +111,14 @@ POST /api/agent/run { "task": "..." }
 | together   | `TOGETHER_API_KEY`, `TOGETHER_MODEL` |
 | anthropic  | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` |
 | mistral    | `MISTRAL_API_KEY`, `MISTRAL_MODEL` |
-| google     | `GOOGLE_API_KEY`, `GOOGLE_MODEL`; опционально релей `GOOGLE_BASE_URL` (см. `cloudflare/gemini-relay/`) |
+| google     | `GOOGLE_API_KEY`, `GOOGLE_MODEL`; релей `GOOGLE_BASE_URL` + `GOOGLE_RELAY_TOKEN` (см. `cloudflare/gemini-relay/`) |
 | ollama     | `OLLAMA_MODEL` (localhost:11434)  |
 
 Дефолт — `openrouter`. Модель создаётся на уровне вызова (коуч и ревьюер могут работать на разных провайдерах цепочки).
 
-**Цепочка фолбэка** — `AI_FALLBACK_CHAIN="google,groq,mistral,ollama"`: при 429/5xx/сетевой ошибке/401+403 запрос уходит следующему провайдеру; после 429 провайдер получает cooldown 10 минут; провайдеры без ключей исключаются автоматически. Не задана → один провайдер из `AI_PROVIDER`. Реализация: `withFallback()` в `runHealthAgent.ts`, реестр — `src/harness/providers.ts` (модуль самодостаточен и переносим). Ошибки 400 (наши схемы) НЕ фолбэкатся — их нужно видеть.
+**Цепочка фолбэка** — `AI_FALLBACK_CHAIN="google,groq,openrouter-free,mistral,ollama"`: при 429/5xx/сетевой ошибке/401+403/402 запрос уходит следующему провайдеру; после 429 провайдер получает cooldown 10 минут; провайдеры без ключей исключаются автоматически. Не задана → один провайдер из `AI_PROVIDER`. Реализация: `withFallback()` в `runHealthAgent.ts`, реестр — `src/harness/providers.ts` (модуль самодостаточен и переносим). Ошибки 400 (наши схемы) НЕ фолбэкатся — их нужно видеть.
+
+**Разделение коуч/ревьюер:** коуч вызывает tools (function calling), поэтому идёт только по провайдерам без флага `supportsTools: false` (сейчас это mistral — несовместимость сериализации tool-calls, см. `docs/MANUAL_UI_TESTS.md` §6). Ревьюер text-only работает по полной цепочке. Порядок в `.env` задаёт приоритет для обеих ролей сразу.
 
 **Локальная аварийная модель:** ollama + `llama3.1:8b` (~5 ГБ RAM, полный цикл агента на CPU ~10 мин). Сервер ollama должен быть запущен.
 
