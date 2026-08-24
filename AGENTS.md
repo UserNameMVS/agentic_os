@@ -106,6 +106,7 @@ POST /api/agent/run { "task": "..." }
 | Провайдер  | Ключ/модель в `.env`              |
 |------------|-----------------------------------|
 | openrouter | `OPENROUTER_API_KEY`, `OPENROUTER_MODEL` |
+| openrouter-free | тот же ключ; `OPENROUTER_FREE_MODEL` — модель с суффиксом `:free`, без оплаты (жёсткие дневные лимиты) |
 | groq       | `GROQ_API_KEY`, `GROQ_MODEL`      |
 | together   | `TOGETHER_API_KEY`, `TOGETHER_MODEL` |
 | anthropic  | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` |

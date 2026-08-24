@@ -6,6 +6,7 @@
 
 export type ProviderId =
   | 'openrouter'
+  | 'openrouter-free'
   | 'groq'
   | 'together'
   | 'anthropic'
@@ -80,6 +81,16 @@ export function buildProviderCfg(id: string): ProviderCfg {
         apiKey: nextOpenRouterKey(),
         model: process.env.OPENROUTER_MODEL ?? 'meta-llama/llama-3.1-70b-instruct',
       };
+    case 'openrouter-free':
+      // Та же ротация ключей openrouter, но модель с суффиксом :free —
+      // без оплаты. У бесплатных моделей жёсткие дневные лимиты на модель,
+      // поэтому в цепочке они идут отдельной линией после платных.
+      return {
+        id: 'openrouter-free',
+        baseURL: OPENROUTER_BASE_URL,
+        apiKey: nextOpenRouterKey(),
+        model: process.env.OPENROUTER_FREE_MODEL ?? 'nvidia/nemotron-3-super-120b-a12b:free',
+      };
     case 'mistral':
       return {
         id: 'mistral',
@@ -104,7 +115,7 @@ export function buildProviderCfg(id: string): ProviderCfg {
     }
     default:
       throw new Error(
-        `Неизвестный провайдер: ${id}. Доступны: openrouter, groq, together, anthropic, mistral, ollama, google`
+        `Неизвестный провайдер: ${id}. Доступны: openrouter, openrouter-free, groq, together, anthropic, mistral, ollama, google`
       );
   }
 }
@@ -172,19 +183,20 @@ export function markRateLimitCooldown(id: ProviderId): void {
 }
 
 // Классификация ошибки: можно ли попробовать следующего провайдера.
-// Фолбэк — на временные проблемы (квота, 5xx, сеть) и мёртвую аутентификацию.
-// НЕ фолбэк — на 400 (наши ошибки: схема инструмента/запроса), их надо видеть и чинить.
+// Фолбэк — на временные проблемы (квота, 5xx, сеть), мёртвую аутентификацию
+// и исчерпанные кредиты (402). НЕ фолбэк — на 400 (наши ошибки: схема
+// инструмента/запроса), их надо видеть и чинить.
 export function isFallbackable(err: unknown): boolean {
   const status = (err as { statusCode?: number })?.statusCode;
   if (typeof status === 'number') {
-    if (status === 429 || status === 401 || status === 403) return true;
+    if (status === 429 || status === 401 || status === 403 || status === 402) return true;
     if (status >= 500) return true;
     return false;
   }
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
   return (
     /\b429\b|rate.?limit|too many requests|quota/.test(msg) ||
-    /\b40[13]\b|unauthorized|forbidden|invalid api key/.test(msg) ||
+    /\b40[123]\b|unauthorized|forbidden|invalid api key|payment required/.test(msg) ||
     /\b5\d{2}\b|bad gateway|service unavailable|internal server error/.test(msg) ||
     /fetch failed|econnrefused|etimedout|enotfound|socket hang up|terminated|network/.test(msg)
   );
