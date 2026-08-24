@@ -39,9 +39,9 @@ lib/utils.ts                  # cn() — merge классов (clsx + tailwind-m
 src/
   agents/healthCoach.ts       # Health Coach на OpenAI Agents SDK: buildCoachAgent + runCoach (tools)
   agents/safetyReviewer.ts    # askReviewer — «чистый» агент, ТОЛЬКО текст плана на вход, без tools
-  harness/runHealthAgent.ts   # runHealthAgent(task, maxRounds=3): оркестратор, предфильтр, фолбэк-вызовы LLM
+  harness/runHealthAgent.ts   # runHealthAgent(task, opts): оркестратор, предфильтр, фолбэк, resultKind "plan"|"shopping_list"
   harness/providers.ts        # реестр провайдеров + AI_FALLBACK_CHAIN (цепочка фолбэка, cooldown после 429)
-  harness/validateReview.ts   # ReviewSchema (zod) + parseReview + safeReviewWithRetry (один ретрай)
+  harness/validateReview.ts   # ReviewSchema + BreakdownSchema (рубрика 5×0–2), normalizeReview — вердикт по порогу назначает код, safeReviewWithRetry
   harness/rounds.ts           # RoundState { round, plan, review } + история раундов (RoundsTracker)
   harness/score.ts            # computeScore: итоговый score (последний approve) + флаг improved
   harness/promptVersions.ts   # загрузка промптов; ACTIVE_PROMPTS = { coach: 'v2', reviewer: 'v1' }
@@ -49,7 +49,7 @@ src/
     profile.ts                # getProfile + getProfileTool (читает data/profile.md)
     logs.ts                   # getRecentLog(days) + getRecentLogTool (последние N дней из data/log.md)
     plans.ts                  # savePlan(markdown) — вызывает только harness после approve, не tool
-    shopping.ts               # generateShoppingList(plan) + tool (пишет data/shopping.md)
+    shopping.ts               # generateShoppingList(plan) с количеством (г/мл/шт) + readShoppingList (data/shopping.md)
     workouts.ts               # suggestWorkoutTemplate(goal) + tool (захардкоженные шаблоны)
     recipes.ts                # listFavoriteRecipes + tool (читает data/recipes.md)
 prompts/
@@ -98,6 +98,12 @@ POST /api/agent/run { "task": "..." }
 `toolCalls` — имена инструментов Health Coach, вызванных за все раунды (в порядке вызова); UI показывает их в блоке «Что сделал агент».
 
 При `needs_human_professional` UI показывает предупреждение «Этот запрос требует консультации специалиста» и **не** отображает план.
+
+**Вердикт учитывает не модель, а код:** Safety Reviewer возвращает рубрику 5×0–2 (`breakdown`),
+harness пересчитывает `score` и сравнивает с `approveThreshold` (по умолчанию 9) — решение
+`approve`/`revise` детерминированное, `needs_human_professional` модели не изменяется.
+При запросе про «список покупок», если коуч вызвал `generateShoppingList`, оркестратор
+завершает цикл раньше и возвращает `resultKind: "shopping_list"` без Safety-ревью.
 
 ## Провайдеры LLM
 

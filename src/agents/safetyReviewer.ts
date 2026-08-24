@@ -19,7 +19,11 @@ export async function askReviewer(
     const { text } = await generateText({
       model,
       prompt: `${basePrompt}${hint}`,
-      maxOutputTokens: 2048, // ревьюер возвращает компактный JSON; предел защищает от перерасхода
+      // Ревьюер возвращает компактный JSON, но у gemini-2.5-flash (и других моделей)
+      // «думалка» тратит место в лимите вывода: запас 8192 гарантирует, что JSON не
+      // обрежется на середине issues (иначе parseReview достроит хвост, но лучше
+      // не доводить до этого).
+      maxOutputTokens: 8192,
     });
     return text;
   });

@@ -29,6 +29,14 @@ type Review = {
   verdict: Verdict
   score: number
   issues: string[]
+  // Рубрика 5×0–2, по которой harness пересчитывает score (вердикт считает код).
+  breakdown?: {
+    safety: number
+    realism: number
+    personalization: number
+    specificity: number
+    clarity: number
+  }
 }
 
 type RoundState = {
@@ -38,6 +46,7 @@ type RoundState = {
 }
 
 type AgentResult = {
+  resultKind?: 'plan' | 'shopping_list'
   plan: string
   review: Review
   rounds: RoundState[]
@@ -111,6 +120,7 @@ export default function Home() {
   }
 
   const needsHuman = result?.review.verdict === 'needs_human_professional'
+  const isShoppingList = result?.resultKind === 'shopping_list'
   const meta = result ? VERDICT_META[result.review.verdict] : null
 
   return (
@@ -214,7 +224,10 @@ export default function Home() {
       {/* Result */}
       {status === 'result' && result && meta && (
         <section
-          className='grid gap-6 lg:grid-cols-[minmax(0,1fr)_320px] lg:items-start'
+          className={cn(
+            'grid gap-6 lg:items-start',
+            isShoppingList ? 'lg:grid-cols-1' : 'lg:grid-cols-[minmax(0,1fr)_320px]'
+          )}
           aria-label='Результат обработки задачи'>
           {needsHuman ? (
             <Alert variant='destructive'>
@@ -255,8 +268,13 @@ export default function Home() {
                   <CardHeader>
                     <CardTitle className='flex items-center gap-2'>
                       <Sparkles className='size-4 text-primary' aria-hidden='true' />
-                      План
+                      {isShoppingList ? 'Список покупок' : 'План'}
                     </CardTitle>
+                    {isShoppingList && (
+                      <CardDescription>
+                        Составлен generateShoppingList и сохранён в data/shopping.md
+                      </CardDescription>
+                    )}
                   </CardHeader>
                   <CardContent>
                     <pre className='whitespace-pre-wrap font-sans text-sm leading-relaxed text-foreground text-pretty'>
@@ -268,7 +286,8 @@ export default function Home() {
             </div>
           )}
 
-          <Card className='lg:sticky lg:top-6'>
+          {!isShoppingList && (
+            <Card className='lg:sticky lg:top-6'>
             <CardHeader>
               <div className='flex items-center justify-between gap-3'>
                 <CardTitle className='flex items-center gap-2 text-base'>
@@ -390,7 +409,8 @@ export default function Home() {
                 )}
               </div>
             </CardContent>
-          </Card>
+            </Card>
+          )}
         </section>
       )}
     </main>

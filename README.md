@@ -1,6 +1,6 @@
 # Wellness Agent v1
 
-Next.js-приложение: **Health Coach** агент + **Safety Reviewer** агент с revision loop (до 3 раундов). Логика агентов перенесена из CLI V0 без изменений — промпты и цикл идентичны.
+Next.js-приложение: **Health Coach** агент + **Safety Reviewer** агент с revision loop (до 3 раундов). Логика портирована из CLI без изменений промптов и цикла; итоговый вердикт одобрения назначает harness по рубрике, а не «самооценка» модели (см. «Вердикт»).
 
 ## Быстрый старт
 
@@ -15,18 +15,27 @@ npm run dev
 
 `POST /api/agent/run`
 
+Тело запроса (`task` обязателен; остальные поля — опциональные настройки цикла):
+
 ```json
-{ "task": "составь план питания на завтра" }
+{
+  "task": "составь план питания на завтра",
+  "maxRounds": 3,
+  "minRounds": 1,
+  "approveThreshold": 9
+}
 ```
 
 Ответ:
 
 ```json
 {
+  "resultKind": "plan",
   "plan": "…",
   "review": {
     "verdict": "approve | revise | needs_human_professional",
     "score": 8,
+    "breakdown": { "safety": 2, "realism": 2, "personalization": 1, "specificity": 1, "clarity": 2 },
     "issues": ["…"]
   },
   "rounds": [
@@ -35,80 +44,124 @@ npm run dev
   ],
   "finalScore": 8,
   "improved": true,
-  "promptVersions": { "coach": "v1", "reviewer": "v1" },
+  "promptVersions": { "coach": "v2", "reviewer": "v2" },
+  "toolCalls": ["getProfile", "getRecentLog"],
+  "providers": { "coach": "openrouter", "reviewer": "groq" },
   "durationMs": 12345
 }
 ```
 
+### Вердикт
+
+Safety Reviewer возвращает рубрику из 5 осей (`breakdown`, каждая 0–2); сумма даёт `score` 0–10. Итоговый вердикт назначает harness по порогу `approveThreshold` (по умолчанию 9):
+
+- `score >= approveThreshold` → `approve`;
+- иначе → `revise`;
+- `needs_human_professional` модели не перезаписывается.
+
+Модель не может «сама одобрить» план: даже при `approve` раньше `minRounds` (по умолчанию 1) решение принудительно переводится в `revise` с контрольными замечаниями.
+
+`resultKind` — `"plan"` (обычный wellness-план) или `"shopping_list"` (запрос «список покупок»: Safety-ревью пропускается, результат автоодобрен). `toolCalls` — имена инструментов Health Coach за все раунды; `providers` — фактически ответившие провайдеры при фолбэке.
+
 ## UI
 
 - **idle** — textarea + кнопка Run Agent;
-- **running** — текст «Агент работает…»;
-- **result** — финальный план, verdict, score, список issues, количество раундов, итоговый score, время выполнения, свёрнутая история раундов (каждый раунд: номер — verdict — score).
+- **running** — «Обрабатываем задачу» + скелетон;
+- **result** — план или список покупок, verdict, score (Progress-бар), список issues, количество раундов, итоговый score, время выполнения, блок «Что сделал агент» (toolCalls), ответившие провайдеры, свёрнутая история раундов.
 
-Если `verdict = needs_human_professional`, показывается заметное предупреждение **«Этот запрос требует консультации специалиста»**, план не отображается.
+Если `verdict = needs_human_professional` — предупреждение **«Требуется консультация специалиста»**, план не отображается.
+
+При `resultKind = "shopping_list"` UI показывает карточку **«Список покупок»** и скрывает Safety-блок.
 
 ## Архитектура
 
 ```
 User Input (task)
-    ↓ POST /api/agent/run { task }
-runHealthAgent(task, maxRounds = 3)
-    ├── Предфильтр (regex) ──► блокирует медицинские запросы до вызова LLM
-    ├── promptVersions ──► загрузка активных промптов из prompts/*.md
-    ├── Health Coach ──► генерирует план
-    ├── Safety Reviewer ──► проверяет безопасность (Zod + один ретрай)
-    └── approve / revise (до maxRounds раундов) / needs_human_professional
+    ↓ POST /api/agent/run { task, maxRounds, minRounds, approveThreshold }
+runHealthAgent(task, opts)
+    ├── Предфильтр (regex) ─── блокирует медицинские запросы до вызова LLM
+    ├── promptVersions ─────── async-загрузка активных промптов из prompts/*.md
+    ├── Health Coach (tools) ─ генерирует план через function calling
+    ├── Safety Reviewer ────── возвращает breakdown 5×0–2; вердикт по порогу назначает harness
+    └── approve / revise (до maxRounds) / needs_human_professional
         ↓
-Ответ { plan, review, rounds, finalScore, improved, promptVersions, durationMs, toolCalls }
-    → UI (данные также пишутся в data/output.md)
+        · approve ───────────────────► savePlan в data/output.md (решает harness)
+        · запрос покупок + generateShoppingList ─► resultKind "shopping_list"
+    ↓
+Ответ { resultKind, plan, review, rounds, finalScore, improved, toolCalls, providers, durationMs }
+    → UI
 ```
 
 ## Структура
 
-```
+```text
 app/
-  page.tsx                    # UI: textarea + Run Agent + блок результата (клиентский компонент)
-  api/agent/run/route.ts      # POST-эндпоинт, вызывает runHealthAgent
-  layout.tsx                  # корневой layout (App Router)
+  page.tsx                     # UI: textarea + Run Agent + результат (клиентский компонент)
+  api/agent/run/route.ts        # POST-эндпоинт, runtime: nodejs, пробрасывает опции цикла
+  layout.tsx                    # корневой layout (App Router)
+components/
+  ui/                          # shadcn/ui примитивы (button, card, badge, alert, progress, …)
+lib/
+  utils.ts                      # cn() — merge классов (clsx + tailwind-merge)
 src/
-  agents/healthCoach.ts       # askCoach(model, baseContext, previousPlan, issues) — промпт из prompts/
-  agents/safetyReviewer.ts    # askReviewer(model, reviewerPrompt, plan) — промпт из prompts/
-  harness/runHealthAgent.ts   # runHealthAgent(task, maxRounds=3): оркестратор, предфильтр, фолбэк-вызовы LLM
-  harness/providers.ts        # реестр провайдеров + AI_FALLBACK_CHAIN (цепочка, cooldown 429)
-  harness/validateReview.ts   # ReviewSchema (zod) + parseReview + safeReviewWithRetry (один ретрай)
-  harness/rounds.ts           # RoundState { round, plan, review } + история раундов (RoundsTracker)
-  harness/score.ts            # computeScore: итоговый score (последний approve) + флаг improved
-  harness/promptVersions.ts   # загрузка промптов; ACTIVE_PROMPTS = { coach: 'v1', reviewer: 'v1' }
-cloudflare/gemini-relay/      # Cloudflare Worker: прокси к Google API для недоступных регионов
-scripts/browser-cases.mjs     # браузерные автотесты UI по docs/MANUAL_UI_TESTS.md
+  agents/
+    healthCoach.ts              # buildCoachAgent + runCoach — OpenAI Agents SDK, function calling
+    safetyReviewer.ts          # askReviewer — «чистый» агент: только текст плана, без tools
+  harness/
+    runHealthAgent.ts           # оркестратор, предфильтр, фолбэк-вызовы, resultKind
+    providers.ts                # реестр провайдеров + AI_FALLBACK_CHAIN (cooldown после 429)
+    validateReview.ts         # ReviewSchema + BreakdownSchema, normalizeReview, safeReviewWithRetry
+    rounds.ts                   # RoundState { round, plan, review } + история раундов
+    score.ts                  # computeScore: итоговый score (последний approve) + improved
+    promptVersions.ts           # загрузка промптов; ACTIVE_PROMPTS = { coach: 'v2', reviewer: 'v2' }
+  skills/
+    profile.ts                 # getProfile — читает data/profile.md
+    logs.ts                    # getRecentLog(days) — последние N дней из data/log.md
+    plans.ts                    # savePlan — запись в data/output.md (решает harness)
+    recipes.ts                 # listFavoriteRecipes — читает data/recipes.md
+    workouts.ts               # suggestWorkoutTemplate(goal) — захардкоженные шаблоны
+    shopping.ts                # generateShoppingList (с количеством г/мл/шт) + readShoppingList (data/shopping.md)
 prompts/
-  healthCoach.v1.md           # системный промпт Health Coach (активная v1)
-  healthCoach.v2.md           # пример смены версии без правок кода
-  safetyReviewer.v1.md        # системный промпт Safety Reviewer
+  safetyReviewer.v1.md         # историческая версия (не активна)
+  safetyReviewer.v2.md         # активная версия Safety Reviewer (рубрика 5×0–2)
+  healthCoach.v1.md            # историческая версия (не активна)
+  healthCoach.v2.md             # активная версия Health Coach
 data/
   profile.md                  # профиль пользователя
-  log.md                      # дневник (сон, еда, тренировки)
-  output.md                   # записывается финальный план (и при approve, и при лимите раундов)
+  log.md                       # дневник (сон, еда, тренировки)
+  output.md                    # записывается финальный план (после approve или лимита раундов)
+  shopping.md                 # записывается список покупок (generateShoppingList)
+cloudflare/
+  gemini-relay/               # Cloudflare Worker: релей к Google API для недоступных регионов
+scripts/
+  browser-cases.mjs            # браузерные автотесты UI по docs/MANUAL_UI_TESTS.md
+docs/
+  PROMPT.md                    # постановка задачи для портирования V0 → Next.js
+  MANUAL_UI_TESTS.md           # ручные сценарии тестирования UI
 ```
 
-> **Версии промптов.** Активные версии задаются в `src/harness/promptVersions.ts` (`ACTIVE_PROMPTS = { coach: 'v1', reviewer: 'v1' }`). Создание нового файла `prompts/<имя>.v2.md` и смена версии в `ACTIVE_PROMPTS` меняет поведение агентов без правок кода и промптов.
+> **Версии промптов.** Активные версии задаются в `src/harness/promptVersions.ts`
+> (`ACTIVE_PROMPTS = { coach: 'v2', reviewer: 'v2' }`). Создание нового файла
+> `prompts/<имя>.vX.md` и смена версии в `ACTIVE_PROMPTS` меняет поведение агентов
+> без правок кода.
 
-## 🔄 Провайдеры и цепочка фолбэка
+## Провайдеры и цепочка фолбэка
 
-Провайдер задаётся в `.env` (`AI_PROVIDER`): `openrouter` (по умолчанию), `groq`, `together`, `anthropic`, `mistral`, `google`, `ollama`. Ключи и модели — там же.
+Провайдер задаётся в `.env` (`AI_PROVIDER`): `openrouter` (по умолчанию), `openrouter-free`, `groq`, `together`, `anthropic`, `mistral`, `google`, `ollama`. Ключи и модели — там же.
 
-**Цепочка фолбэка** (`AI_FALLBACK_CHAIN=groq,google,mistral`): при 429/5xx/сетевой ошибке или мёртвом ключе запрос автоматически уходит следующему провайдеру из списка; провайдеры без ключей в `.env` исключаются, после rate-limit (429) провайдер ставится на cooldown 10 минут. Если переменная не задана — работает один провайдер из `AI_PROVIDER` (прежнее поведение). Логика изолирована в `src/harness/providers.ts`.
+**Цепочка фолбэка** (`AI_FALLBACK_CHAIN=groq,google,mistral`): при 429/5xx/сети или мёртвом ключе запрос автоматически уходит следующему провайдеру из списка; провайдеры без ключей в `.env` исключаются, после rate-limit (429) провайдер становится на cooldown 10 минут. Если переменная не задана — работает один провайдер из `AI_PROVIDER`. Логика изолирована в `src/harness/providers.ts`.
 
 Особенности:
 
-- **google** — из регионов, где API недоступен напрямую, запросы идут через Cloudflare Worker-релей (`cloudflare/gemini-relay`, см. README внутри папки); адрес задаётся `GOOGLE_BASE_URL`.
+- **google** — из регионов, где API недоступен напрямую, запросы идут через Cloudflare Worker-релей (`cloudflare/gemini-relay`); адрес задаётся `GOOGLE_BASE_URL`.
+- **mistral** — не поддерживает tool calling коуча (`supportsTools: false`): используется только текстовым ревьюером.
 - **ollama** — локальная модель как аварийная линия, когда лимиты всех внешних API исчерпаны. Установка: [ollama.com](https://ollama.com), затем `ollama pull llama3.1:8b` (≈5 ГБ RAM, полный цикл агента на CPU ~10 мин). Сервер должен быть запущен (`localhost:11434`).
 
 ## Безопасность
 
 - Агент не ставит диагнозы и не назначает лекарства.
 - При медицинском запросе запрос блокируется предфильтром до вызова LLM и возвращается `needs_human_professional`.
+- Safety Reviewer — «чистый» агент: получает только текст плана, без tools и побочных эффектов; вердикт одобрения назначает код по рубрике, а не модель.
 - Это НЕ медицинский продукт.
 
 ## Тестирование

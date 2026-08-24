@@ -11,7 +11,7 @@ import { writeFileSync } from 'fs';
 import { join } from 'path';
 
 // Пишет markdown в data/output.md и возвращает признак успеха.
-export function savePlan(markdown: string): { ok: true } {
-  writeFileSync(join(process.cwd(), 'data', 'output.md'), markdown, 'utf-8');
+export function savePlan(markdown: string, root = process.cwd()): { ok: true } {
+  writeFileSync(join(root, 'data', 'output.md'), markdown, 'utf-8');
   return { ok: true };
 }

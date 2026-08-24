@@ -11,6 +11,7 @@ import { getRecentLogTool } from '../skills/logs';
 import { listFavoriteRecipesTool } from '../skills/recipes';
 import { suggestWorkoutTemplateTool } from '../skills/workouts';
 import { generateShoppingListTool } from '../skills/shopping';
+import { readLastApprovedPlanTool } from '../skills/lastPlan';
 
 export interface CoachRunResult {
   plan: string;
@@ -26,6 +27,7 @@ export const COACH_TOOLS = [
   listFavoriteRecipesTool,
   suggestWorkoutTemplateTool,
   generateShoppingListTool,
+  readLastApprovedPlanTool,
 ];
 
 // Собирает агента: instructions — системный промпт, model — имя модели провайдера.
@@ -36,10 +38,11 @@ export function buildCoachAgent(instructions: string, model: string): Agent {
     model,
     tools: COACH_TOOLS,
     modelSettings: {
-      // Ограничивает объём ответа: план не требует десятков тысяч токенов,
-      // а жёсткий лимит защищает от перерасхода и зависших запросов.
-      // 1500 подобрано под остаточные бюджеты бесплатных ключей openrouter.
-      maxTokens: 1500,
+      // Ограничивает объём ответа, но с запасом: детальный wellness-план
+      // (6 приёмов пищи + тренировка + триггеры) на русском легко уходит за
+      // 1500 токенов, и модель обрезает finalOutput на середине структуры.
+      // 4096 — компромисс между полнотой плана и защитой от перерасхода.
+      maxTokens: 4096,
     },
   });
 }

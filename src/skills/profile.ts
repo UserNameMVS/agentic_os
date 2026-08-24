@@ -6,8 +6,8 @@ import { tool } from '@openai/agents';
 import { z } from 'zod';
 
 // Возвращает полный текст профиля (цель, ограничения, предпочтения, режим).
-export function getProfile(): string {
-  return readFileSync(join(process.cwd(), 'data', 'profile.md'), 'utf-8');
+export function getProfile(root = process.cwd()): string {
+  return readFileSync(join(root, 'data', 'profile.md'), 'utf-8');
 }
 
 // Инструмент Health Coach. Без параметров: читает профиль целиком.

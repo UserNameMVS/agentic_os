@@ -30,8 +30,8 @@ function parseLogBlocks(raw: string): LogBlock[] {
 }
 
 // Возвращает последние `days` дней дневника (строкой), по умолчанию — последние 7 суток.
-export function getRecentLog(days = 7): string {
-  const raw = readFileSync(join(process.cwd(), 'data', 'log.md'), 'utf-8');
+export function getRecentLog(days = 7, root = process.cwd()): string {
+  const raw = readFileSync(join(root, 'data', 'log.md'), 'utf-8');
   const blocks = parseLogBlocks(raw).filter((b) => b.date);
   if (blocks.length === 0) return 'Дневник пуст.';
 

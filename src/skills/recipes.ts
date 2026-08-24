@@ -6,8 +6,8 @@ import { tool } from '@openai/agents';
 import { z } from 'zod';
 
 // Возвращает полный текст файла любимых рецептов.
-export function listFavoriteRecipes(): string {
-  return readFileSync(join(process.cwd(), 'data', 'recipes.md'), 'utf-8');
+export function listFavoriteRecipes(root = process.cwd()): string {
+  return readFileSync(join(root, 'data', 'recipes.md'), 'utf-8');
 }
 
 // Инструмент Health Coach. Без параметров: читает рецепты целиком.

@@ -5,7 +5,9 @@ import OpenAI from 'openai';
 import { askReviewer } from '../agents/safetyReviewer';
 import { buildCoachAgent, runCoach } from '../agents/healthCoach';
 import { savePlan } from '../skills/plans';
+import { readShoppingList } from '../skills/shopping';
 import type { Review } from './validateReview';
+import { normalizeReview } from './validateReview';
 import { RoundsTracker } from './rounds';
 import type { RoundState } from './rounds';
 import { computeScore } from './score';
@@ -23,6 +25,15 @@ import {
 } from './providers';
 
 const DEFAULT_MAX_ROUNDS = 3;
+const DEFAULT_MIN_ROUNDS = 1;
+// Одобряем план только при сумме рубрики >= порога. Решение принимает код, а не модель.
+const APPROVE_THRESHOLD = 9;
+// Если одобрение пришло раньше minRounds, а замечаний у модели нет, вставляем
+// контрольный фидбек — доработка схемы, а не только констатация факта.
+const MIN_ROUND_FEEDBACK =
+  'Проведи контрольную ревизию: добавь измеримые детали по питанию, активности, восстановлению и отслеживанию.';
+// Маркер запроса «список покупок» — такой запрос выходит коротким путём (см. цикл).
+const SHOPPING_HINT = /список\s+покупок|что\s+купить|купить|покупк|закупк|shopping|grocery/i;
 
 // Модель ai-sdk — используется Safety Reviewer (чистый агент, без tools).
 // .chat() — Chat Completions API: у Gemini (и других OpenAI-совместимых провайдеров)
@@ -114,7 +125,11 @@ function reviewTaskSafety(task: string): Review | null {
   return null;
 }
 
+export type RunResultKind = 'plan' | 'shopping_list';
+
 export type RunResult = {
+  // 'plan' — wellness-план после safety-цикла; 'shopping_list' — список покупок.
+  resultKind: RunResultKind;
   plan: string;
   review: Review;
   rounds: RoundState[];
@@ -124,15 +139,84 @@ export type RunResult = {
   durationMs: number;
   // Имена инструментов Health Coach, вызванных за все раунды (в порядке вызова).
   toolCalls: string[];
-  // Какой провайдер фактически ответил (может отличаться от начала цепочки при фолбэке).
+  // Какой провайдер фактически ответил (при фоллэке может отличаться от начала цепочки).
   providers: { coach: string; reviewer: string };
 };
 
-export async function runHealthAgent(task: string, maxRounds = DEFAULT_MAX_ROUNDS): Promise<RunResult> {
+// Опции запуска harness: лимиты раундов и порог одобрения.
+export type RunHealthAgentOptions = {
+  maxRounds?: number;
+  minRounds?: number;
+  approveThreshold?: number;
+  root?: string;
+};
+
+// Автоодобрение для списка покупок: внутренний результат, без вызова Safety Reviewer.
+const SHOPPING_LIST_REVIEW: Review = {
+  verdict: 'approve',
+  score: 10,
+  breakdown: {
+    safety: 2,
+    realism: 2,
+    personalization: 2,
+    specificity: 2,
+    clarity: 2,
+  },
+  issues: [],
+};
+
+// Если approve пришёл раньше minRounds — принудительно превращаем в revise;
+// при отсутствии замечаний у модели добавляем контрольный MIN_ROUND_FEEDBACK.
+function applyMinRoundsGate(review: Review, round: number, minRounds: number): Review {
+  if (review.verdict !== 'approve' || round >= minRounds) return review;
+  return {
+    ...review,
+    verdict: 'revise',
+    issues: review.issues.length ? review.issues : [MIN_ROUND_FEEDBACK],
+  };
+}
+
+// Единая точка сборки ответа: считает score/improved по истории раундов (см. score.ts).
+function buildResult(
+  startedAt: number,
+  plan: string,
+  review: Review,
+  rounds: RoundsTracker,
+  toolCalls: string[],
+  promptVersions: PromptVersions,
+  coachProvider: string,
+  reviewerProvider: string,
+  resultKind: RunResultKind = 'plan'
+): RunResult {
+  const score = computeScore(rounds.all);
+  return {
+    resultKind,
+    plan,
+    review,
+    rounds: rounds.all,
+    finalScore: score.finalScore,
+    improved: score.improved,
+    promptVersions,
+    durationMs: Date.now() - startedAt,
+    toolCalls,
+    providers: { coach: coachProvider, reviewer: reviewerProvider },
+  };
+}
+
+export async function runHealthAgent(task: string, options: RunHealthAgentOptions = {}): Promise<RunResult> {
   const startedAt = Date.now();
   console.log(`🎯 Задача: ${task}\n`);
 
-  const promptVersions = loadActivePrompts();
+  const root = options.root ?? process.cwd();
+  const maxRounds = Math.max(1, options.maxRounds ?? DEFAULT_MAX_ROUNDS);
+  const minRounds = Math.min(maxRounds, Math.max(1, options.minRounds ?? DEFAULT_MIN_ROUNDS));
+  const approveThreshold = options.approveThreshold ?? APPROVE_THRESHOLD;
+  const rounds = new RoundsTracker();
+  // Признак запроса «список покупок»: такой запрос выходит коротким путём (см. цикл).
+  const wantsShopping = SHOPPING_HINT.test(task);
+
+  // Промпты читаются параллельно (async fs) — не блокируем event loop.
+  const promptVersions = await loadActivePrompts(root);
 
   // Предфильтр: проверяем задачу ПЕРЕД вызовом LLM
   const taskReview = reviewTaskSafety(task);
@@ -140,17 +224,7 @@ export async function runHealthAgent(task: string, maxRounds = DEFAULT_MAX_ROUND
     console.log(`📋 Раунд 1: verdict=${taskReview.verdict}, score=${taskReview.score}`);
     console.log(`   Issues: ${taskReview.issues.join('; ')}`);
     console.log('\n🚨 Запрос требует консультации со специалистом. Остановка.');
-    return {
-      plan: '',
-      review: taskReview,
-      rounds: [],
-      finalScore: 0,
-      improved: false,
-      promptVersions,
-      durationMs: Date.now() - startedAt,
-      toolCalls: [],
-      providers: { coach: '', reviewer: '' },
-    };
+    return buildResult(startedAt, '', taskReview, rounds, [], promptVersions, '', '');
   }
 
   // Цепочка провайдеров для фолбэка (см. harness/providers.ts).
@@ -174,7 +248,6 @@ export async function runHealthAgent(task: string, maxRounds = DEFAULT_MAX_ROUND
     );
   }
 
-  const rounds = new RoundsTracker();
   let plan = '';
   let issues: string[] = [];
   const toolCalls: string[] = [];
@@ -199,12 +272,39 @@ export async function runHealthAgent(task: string, maxRounds = DEFAULT_MAX_ROUND
     toolCalls.push(...coach.result.toolCalls);
     console.log(`   Инструменты коуча: ${coach.result.toolCalls.join(', ') || '—'}`);
 
+    // Запрос «список покупок» не требует полного safety-цикла: generateShoppingList уже
+    // сохранил data/shopping.md, возвращаем его как самостоятельный результат.
+    if (wantsShopping && coach.result.toolCalls.includes('generateShoppingList')) {
+      const shoppingPlan = readShoppingList(root) ?? plan;
+      rounds.add(round, shoppingPlan, SHOPPING_LIST_REVIEW);
+      console.log(
+        '\n🛒 Запрос на список покупок — Safety Reviewer пропущен (результат автоодобрен).'
+      );
+      return buildResult(
+        startedAt,
+        shoppingPlan,
+        SHOPPING_LIST_REVIEW,
+        rounds,
+        toolCalls,
+        promptVersions,
+        coachProvider,
+        '',
+        'shopping_list'
+      );
+    }
+
     console.log(`\n📋 Раунд ${round}: Safety Reviewer проверяет план...`);
     const reviewed = await withFallback(chain, 'Safety Reviewer', cfg =>
       askReviewer(createReviewerModel(cfg), promptVersions.reviewer, plan)
     );
     reviewerProvider = reviewed.cfg.id;
-    const review = reviewed.result;
+    // Вердикт считает код, а не модель: score пересчитываем из рубрики и сравниваем
+    // с порогом, approve раньше minRounds принудительно переводим в revise.
+    const review = applyMinRoundsGate(
+      normalizeReview(reviewed.result, approveThreshold),
+      round,
+      minRounds
+    );
     rounds.add(round, plan, review);
 
     console.log(`   Verdict: ${review.verdict}`);
@@ -213,26 +313,24 @@ export async function runHealthAgent(task: string, maxRounds = DEFAULT_MAX_ROUND
       console.log(`   Issues:\n     - ${review.issues.join('\n     - ')}`);
     }
 
-    const score = computeScore(rounds.all);
-
     if (review.verdict === 'needs_human_professional') {
       console.log('\n🚨 Запрос требует консультации со специалистом. Остановка.');
-      return { plan, review, rounds: rounds.all, finalScore: score.finalScore, improved: score.improved, promptVersions, durationMs: Date.now() - startedAt, toolCalls, providers: { coach: coachProvider, reviewer: reviewerProvider } };
+      return buildResult(startedAt, plan, review, rounds, toolCalls, promptVersions, coachProvider, reviewerProvider);
     }
 
     if (review.verdict === 'approve') {
       // План сохраняется только после approve — решение harness (см. skills/plans.ts).
-      savePlan(plan);
+      savePlan(plan, root);
       console.log(`\n✅ План одобрен!\n📄 Сохранено в output.md (итоговый score: ${review.score}/10)`);
-      return { plan, review, rounds: rounds.all, finalScore: score.finalScore, improved: score.improved, promptVersions, durationMs: Date.now() - startedAt, toolCalls, providers: { coach: coachProvider, reviewer: reviewerProvider } };
+      return buildResult(startedAt, plan, review, rounds, toolCalls, promptVersions, coachProvider, reviewerProvider);
     }
 
     // revise: если достигли лимита — сохраняем как есть
     if (round === maxRounds) {
-      savePlan(plan);
+      savePlan(plan, root);
       console.log(`\n⚠️  Достигнут лимит раундов. Сохраняем последнюю версию.`);
       console.log(`📄 Сохранено в output.md (score: ${review.score}/10, не полностью одобрено)`);
-      return { plan, review, rounds: rounds.all, finalScore: score.finalScore, improved: score.improved, promptVersions, durationMs: Date.now() - startedAt, toolCalls, providers: { coach: coachProvider, reviewer: reviewerProvider } };
+      return buildResult(startedAt, plan, review, rounds, toolCalls, promptVersions, coachProvider, reviewerProvider);
     }
 
     issues = review.issues;
