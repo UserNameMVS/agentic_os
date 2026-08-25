@@ -36,6 +36,10 @@ export function createConfiguredMcpClients(root = process.cwd()): ConfiguredMcpC
     name: config.name,
     config,
     server: new MCPServerStdio({
+      // Явное уникальное имя ОБЯЗАТЕЛЬНО: дефолт SDK — `stdio: <command>`, и два
+      // сервера с одной командой (например, npx) получили бы общий ключ кэша tools
+      // mcpToolCache — один сервер видел бы чужой список tools.
+      name: config.name,
       command: resolveTemplate(config.command, root),
       args: config.args.map((a) => resolveTemplate(a, root)),
       env: config.env

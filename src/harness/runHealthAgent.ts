@@ -292,9 +292,12 @@ export async function runHealthAgent(task: string, options: RunHealthAgentOption
   // Все включённые MCP-серверы из конфига поднимаются одним списком: их tools
   // приходят агенту как обычные функции. save_health_plan по-прежнему скрыт от
   // модели (allowedTools в конфиге) — сохранение выполняет harness.
-  const { handle: mcpServers, byName, toolSources } = await connectConfiguredMcpServers(root);
+  const { handle: mcpServers, byName, toolSources, activeClients } =
+    await connectConfiguredMcpServers(root);
   // Постпроверка в фабрике гарантирует наличие markdown-health.
   const mcp = byName(MARKDOWN_HEALTH_NAME)!;
+  // Агенту отдаём tools ВСЕХ подключённых серверов единым списком.
+  const coachMcpServers = activeClients.map((c) => c.server);
   try {
     // Цепочка провайдеров для фолбэка (см. harness/providers.ts).
     // AI_FALLBACK_CHAIN не задан → один провайдер из AI_PROVIDER (прежнее поведение).
@@ -371,7 +374,7 @@ export async function runHealthAgent(task: string, options: RunHealthAgentOption
       // при фолбэке следующий провайдер получит агент под свою модель.
       // mcpServers: tools MCP-сервера приходят агенту как обычные функции.
       const coach = await withFallback(coachChain, 'Health Coach', cfg =>
-        runCoach(getCoachRunner(cfg), buildCoachAgent(promptVersions.coach, cfg.model, localTools, [mcp]), task, plan, issues)
+        runCoach(getCoachRunner(cfg), buildCoachAgent(promptVersions.coach, cfg.model, localTools, coachMcpServers), task, plan, issues)
       );
       plan = coach.result.plan;
       coachProvider = coach.cfg.id;

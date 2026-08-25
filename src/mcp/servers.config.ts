@@ -49,12 +49,20 @@ export const MCP_SERVERS: McpServerConfig[] = [
     command: 'npx',
     args: ['-y', '@modelcontextprotocol/server-filesystem', '{root}/data', '{root}/plans'],
     enabled: true,
+    // Least privilege + компактный контекст: коучу нужны только чтение, запись
+    // и проверка границ. Полные схемы всех 14 tools не влезают в дешёвые модели.
+    allowedTools: ['list_allowed_directories', 'read_file', 'write_file', 'list_directory'],
   },
   {
     name: 'weather',
     command: 'npx',
     args: ['-y', 'open-meteo-mcp-server'],
     enabled: true,
+    // Из 17 tools сервера коучу нужны только два: геокодинг города и прогноз.
+    // Остальные (архивы, море, климат…) только раздували список схем и путали
+    // модели — те начинали выдумывать имена tools. Это фильтр подключения,
+    // а не обёртка: агент вызывает tools как есть.
+    allowedTools: ['geocoding', 'weather_forecast'],
   },
   {
     name: 'notion',
