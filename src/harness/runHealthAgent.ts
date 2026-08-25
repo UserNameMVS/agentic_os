@@ -1,11 +1,12 @@
 import 'dotenv/config';
 import { createOpenAI } from '@ai-sdk/openai';
-import { OpenAIProvider, Runner, connectMcpServers } from '@openai/agents';
+import { OpenAIProvider, Runner } from '@openai/agents';
 import type { MCPServerStdio } from '@openai/agents';
 import OpenAI from 'openai';
 import { askReviewer } from '../agents/safetyReviewer';
 import { buildCoachAgent, runCoach } from '../agents/healthCoach';
-import { createMarkdownMcpServer } from '../mcp/markdownClient';
+import { connectConfiguredMcpServers } from '../mcp/connectServers';
+import { MARKDOWN_HEALTH_NAME } from '../mcp/servers.config';
 import { createLocalCoachTools } from '../skills';
 import { readShoppingList } from '../skills/shopping';
 import type { Review } from './validateReview';
@@ -91,10 +92,6 @@ async function savePlanViaMcp(mcp: MCPServerStdio, markdown: string): Promise<vo
     );
   }
 }
-
-// MCP-tools, доступные САМОЙ модели: save_health_plan исключён — запись плана
-// разрешена только harness'у после approve (двойная защита: toolFilter на клиенте).
-const COACH_MCP_TOOLS = ['read_profile', 'read_recent_logs', 'append_daily_log', 'list_recipes'];
 
 // Вызов LLM с перебором цепочки провайдеров: при 429/5xx/сети/мёртвом ключе —
 // следующий из AI_FALLBACK_CHAIN. Ошибки 400 (наши схемы) пробрасываются сразу.
@@ -292,18 +289,12 @@ export async function runHealthAgent(task: string, options: RunHealthAgentOption
     return finish(startedAt, task, '', taskReview, rounds, [], promptVersions, '', '', root);
   }
 
-  // MCP-сервер markdown-health: отдельный процесс над data/*.md. Коуч получает его
-  // tools (read_profile, read_recent_logs, append_daily_log, list_recipes) через
-  // mcpServers агента; save_health_plan модели не отдаётся — сохранением управляет
-  // harness через то же подключение.
-  const mcp = createMarkdownMcpServer(root, { allowedTools: COACH_MCP_TOOLS });
-  // connectMcpServers: таймауты на connect/close — зависший спавн не подвесит запрос.
-  const mcpServers = await connectMcpServers([mcp], {
-    strict: true,
-    connectTimeoutMs: 10_000,
-    closeTimeoutMs: 5_000,
-  });
-  console.log('🔌 MCP: markdown-health подключён (stdio)');
+  // Все включённые MCP-серверы из конфига поднимаются одним списком: их tools
+  // приходят агенту как обычные функции. save_health_plan по-прежнему скрыт от
+  // модели (allowedTools в конфиге) — сохранение выполняет harness.
+  const { handle: mcpServers, byName, toolSources } = await connectConfiguredMcpServers(root);
+  // Постпроверка в фабрике гарантирует наличие markdown-health.
+  const mcp = byName(MARKDOWN_HEALTH_NAME)!;
   try {
     // Цепочка провайдеров для фолбэка (см. harness/providers.ts).
     // AI_FALLBACK_CHAIN не задан → один провайдер из AI_PROVIDER (прежнее поведение).
@@ -358,6 +349,13 @@ export async function runHealthAgent(task: string, options: RunHealthAgentOption
     const toolCalls: string[] = [];
     // Локальные tools создаются один раз на запуск (root известен).
     const localTools = createLocalCoachTools(root);
+    // Источники tools для трейсов/UI: [weather], [filesystem], [markdown-health]…,
+    // локальные — [local]. Неизвестное имя остаётся как есть.
+    const localToolNames = new Set(localTools.map((t) => String(t.name)));
+    const labelToolCall = (name: string): string => {
+      const source = toolSources.get(name) ?? (localToolNames.has(name) ? 'local' : null);
+      return source ? `[${source}] ${name}` : name;
+    };
     // Фактически ответившие провайдеры (обновляются каждый раунд — при фолбэке меняются).
     let coachProvider = '';
     let reviewerProvider = '';
@@ -377,7 +375,7 @@ export async function runHealthAgent(task: string, options: RunHealthAgentOption
       );
       plan = coach.result.plan;
       coachProvider = coach.cfg.id;
-      toolCalls.push(...coach.result.toolCalls);
+      toolCalls.push(...coach.result.toolCalls.map(labelToolCall));
       console.log(`   Инструменты коуча: ${coach.result.toolCalls.join(', ') || '—'}`);
 
       // Запрос «список покупок» не требует полного safety-цикла: generateShoppingList уже
@@ -451,6 +449,6 @@ export async function runHealthAgent(task: string, options: RunHealthAgentOption
     throw new Error('Цикл runHealthAgent завершился неожиданно.');
   } finally {
     await mcpServers.close();
-    console.log('🔌 MCP: markdown-health отключён');
+    console.log('🔌 MCP: серверы отключены');
   }
 }
