@@ -44,7 +44,7 @@ npm run dev
   ],
   "finalScore": 8,
   "improved": true,
-  "promptVersions": { "coach": "v2", "reviewer": "v2" },
+  "promptVersions": { "coach": "v3", "reviewer": "v2" },
   "toolCalls": ["read_profile", "read_recent_log", "suggestWorkoutTemplate"],
   "providers": { "coach": "openrouter", "reviewer": "groq" },
   "durationMs": 12345
@@ -193,7 +193,7 @@ src/
     validateReview.ts         # ReviewSchema + BreakdownSchema, normalizeReview, safeReviewWithRetry
     rounds.ts                   # RoundState { round, plan, review } + история раундов
     score.ts                  # computeScore: итоговый score (последний approve) + improved
-    promptVersions.ts           # загрузка промптов; ACTIVE_PROMPTS = { coach: 'v2', reviewer: 'v2' }
+    promptVersions.ts           # загрузка промптов; ACTIVE_PROMPTS = { coach: 'v3', reviewer: 'v2' }
     traceRun.ts                # персистентный трейс запуска → runs/run-<timestamp>.json
   skills/
     index.ts                   # createLocalCoachTools(root) — фабрика локальных tools (shopping, workouts, lastPlan)
@@ -208,7 +208,8 @@ prompts/
   safetyReviewer.v1.md         # историческая версия (не активна)
   safetyReviewer.v2.md         # активная версия Safety Reviewer (рубрика 5×0–2)
   healthCoach.v1.md            # историческая версия (не активна)
-  healthCoach.v2.md             # активная версия Health Coach
+  healthCoach.v2.md            # историческая версия (не активна)
+  healthCoach.v3.md            # активная версия Health Coach (погода + guardrails внешних сервисов)
 data/
   profile.md                  # профиль пользователя
   log.md                       # дневник (сон, еда, тренировки)
@@ -231,7 +232,7 @@ docs/
 ```
 
 > **Версии промптов.** Активные версии задаются в `src/harness/promptVersions.ts`
-> (`ACTIVE_PROMPTS = { coach: 'v2', reviewer: 'v2' }`). Создание нового файла
+> (`ACTIVE_PROMPTS = { coach: 'v3', reviewer: 'v2' }`). Создание нового файла
 > `prompts/<имя>.vX.md` и смена версии в `ACTIVE_PROMPTS` меняет поведение агентов
 > без правок кода.
 
