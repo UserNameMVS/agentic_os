@@ -107,7 +107,7 @@ runHealthAgent(task, opts)
 | `save_health_plan { markdown }` | `plans://latest` | data/output.md |
 | `list_recipes` | `recipes://all` | data/recipes.md |
 
-Агенту ничего не надо «переписывать»: harness подключает сервер через `mcpServers` агента (`src/mcp/markdownClient.ts`) — SDK сам превращает MCP-tools в обычные function calls. В трейсе имена MCP-tools попадают в тот же `toolCalls`: для агента это такие же инструменты, как локальные.
+Агенту ничего не надо «переписывать»: harness поднимает серверы из конфига `src/mcp/servers.config.ts` через фабрику `src/mcp/connectServers.ts` и подключает их к агенту через `mcpServers` — SDK сам превращает MCP-tools в обычные function calls. В трейсе имена MCP-tools попадают в тот же `toolCalls`: для агента это такие же инструменты, как локальные.
 
 Намеренно оставлены **локальные tools** (фабрика `createLocalCoachTools(root)` в `src/skills/index.ts`): `generateShoppingList` (LLM извлекает items, код валидирует zod'ом), `suggestWorkoutTemplate`, `readLastApprovedPlan` — наглядный контраст «локальный tool vs MCP tool». Бизнес-правила (score, валидация ревью, решение о сохранении плана) остаются в harness — в MCP ушла только работа с данными. Модели не доступен `save_health_plan`: он скрыт toolFilter'ом на подключении коуча, запись плана выполняет harness через то же соединение.
 
@@ -118,6 +118,55 @@ npm run mcp:inspect
 ```
 
 Или вручную через MCP Inspector: `npx @modelcontextprotocol/inspector node --import tsx src/mcp/markdownHealthServer.ts`.
+
+## Внешние MCP-серверы: интеграция = конфиг
+
+Все MCP-серверы агента описаны в одном месте — `src/mcp/servers.config.ts`.
+Harness поднимает всё включённое и отдаёт tools агенту единым списком.
+**Добавление нового сервера = новая запись в конфиге, ноль правок harness.**
+Инспектор (`npm run mcp:inspect`) читает тот же конфиг и показывает статус и tools каждого сервера.
+
+| Сервер | Пакет | Что даёт агенту | Авторизация |
+|---|---|---|---|
+| markdown-health | наш `src/mcp/markdownHealthServer.ts` | профиль, дневник, рецепты, сохранение плана | не требуется |
+| filesystem | `@modelcontextprotocol/server-filesystem` (npx) | чтение/запись файлов — только в `data/` и `plans/` | не требуется |
+| weather | [`open-meteo-mcp-server`](https://www.npmjs.com/package/open-meteo-mcp-server) (npx) | геокодинг города → координаты и прогноз до 16 дней (Open-Meteo, все tools read-only) | не нужен (Open-Meteo free) |
+| notion | `@notionhq/notion-mcp-server` (npx) | создание страниц в Notion | `NOTION_TOKEN` в `.env` (internal integration); выключен по умолчанию, поднимается сам при наличии токена |
+
+Weather-пакет выбран после проверки запуском: `open-meteo-mcp-server` стартует через
+`npx -y` по stdio без ключей и отдаёт tools `geocoding` и `weather_forecast`.
+
+### Guardrails: «промпт — просьба, конфиг — стена»
+
+Ограничения сначала ставятся там, где их нельзя обойти, и лишь затем повторяются в промпте:
+
+| Сервер | Стена (конфиг/процесс) | Просьба (промпт коуча v3) |
+|---|---|---|
+| filesystem | allowed directories = `data/` и `plans/`, заданы аргументами запуска процесса | работать только с этими папками, перед записью звать `list_allowed_directories` |
+| notion | права integration: ей выдана только страница «Wellness»; токен в `.env` | писать только туда |
+| weather | read-only по природе API — ограничений не требует (не все серверы одинаково опасны) | погода — контекст, не медицинские выводы |
+
+OAuth-серверы не подключаем осознанно: максимум токен из `.env` (notion).
+
+### Демо-сценарии
+
+1. **Погода** — задача: «спланируй тренировку на завтра с учётом погоды».
+   Агент берёт город из `data/profile.md`, вызывает `[weather] geocoding` и
+   `[weather] weather_forecast`; при плохой погоде переносит тренировку в зал.
+2. **Filesystem** — задача: «сохрани мой план ещё и в отдельный файл plans/<дата>.md».
+   Агент пишет файл через `[filesystem] write_file` — только внутри `plans/`.
+3. **Notion** (при `NOTION_TOKEN`) — задача: «сохрани план страницей в мой Notion».
+   Агент создаёт страницу на «Wellness» через `[notion] API-post-search` +
+   `API-create-a-page`. Без токена сервер молча не поднимается и ничего не ломает.
+
+Источники tools видны в UI («Что сделал агент») и в трейсах `runs/`: каждый вызов
+помечен префиксом — `[weather]`, `[filesystem]`, `[notion]`, `[markdown-health]`, `[local]`.
+
+### Что подключить ещё (не подключено)
+
+- **Google Calendar** (`@gongrzhe/server-calendar-mcp`) — требует OAuth-flow, поэтому вынесен за скобки.
+- **Database** (`@modelcontextprotocol/server-postgres` / `server-sqlite`) — SQL-запросы к БД.
+- **Web Search** (Brave/Tavily MCP) — поиск в интернете.
 
 ## Структура
 
@@ -136,7 +185,8 @@ src/
     safetyReviewer.ts          # askReviewer — «чистый» агент: только текст плана, без tools
   mcp/
     markdownHealthServer.ts     # MCP-сервер над data/*.md: 5 tools + 4 resources (stdio)
-    markdownClient.ts           # клиентская фабрика: спавн процесса, connect/close в harness
+    servers.config.ts           # конфиг всех MCP-серверов: добавление сервера = запись здесь
+    connectServers.ts           # фабрика подключения серверов из конфига
   harness/
     runHealthAgent.ts           # оркестратор, предфильтр, фолбэк-вызовы, resultKind
     providers.ts                # реестр провайдеров + AI_FALLBACK_CHAIN (cooldown после 429)

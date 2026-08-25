@@ -44,14 +44,15 @@ src/
   mcp/markdownHealthServer.ts # MCP-сервер над data/*.md (stdio): read_profile, read_recent_logs,
                               #   append_daily_log, save_health_plan, list_recipes + ресурсы profile://me,
                               #   logs://recent, recipes://all, plans://latest. Все логи — в stderr!
-  mcp/markdownClient.ts       # клиентская фабрика: спавн `node --import tsx` (без import 'tsx' — иначе Turbopack падает)
+  mcp/servers.config.ts       # конфиг всех MCP-серверов: добавление сервера = запись здесь
+  mcp/connectServers.ts       # фабрика подключения серверов из конфига
   harness/runHealthAgent.ts   # runHealthAgent(task, opts): оркестратор, предфильтр, фолбэк, resultKind "plan"|"shopping_list";
                               #   запускает и закрывает MCP-сервер, сохраняет план через MCP-tool save_health_plan
   harness/providers.ts        # реестр провайдеров + AI_FALLBACK_CHAIN (цепочка фолбэка, cooldown после 429)
   harness/validateReview.ts   # ReviewSchema + BreakdownSchema (рубрика 5×0–2), normalizeReview — вердикт по порогу назначает код, safeReviewWithRetry
   harness/rounds.ts           # RoundState { round, plan, review } + история раундов (RoundsTracker)
   harness/score.ts            # computeScore: итоговый score (последний approve) + флаг improved
-  harness/promptVersions.ts   # загрузка промптов; ACTIVE_PROMPTS = { coach: 'v2', reviewer: 'v1' }
+  harness/promptVersions.ts   # загрузка промптов; ACTIVE_PROMPTS = { coach: 'v3', reviewer: 'v2' }
   skills/                    # бизнес-логика данных + локальные tools (index.ts собирает их фабрикой createLocalCoachTools(root))
     index.ts                  # createLocalCoachTools(root) — локальные tools коуча (workouts, shopping, lastPlan)
     profile.ts                # getProfile — логика чтения data/profile.md (отдаёт MCP-сервер)
@@ -62,9 +63,11 @@ src/
     recipes.ts                # listFavoriteRecipes — логика чтения data/recipes.md (MCP-сервер)
     lastPlan.ts               # readLastApprovedPlan + createReadLastApprovedPlanTool(root) — чтение последнего плана
 prompts/
-  healthCoach.v1.md             # системный промпт Health Coach (активная v1)
-  healthCoach.v2.md            # пример смены версии без правок кода
-  safetyReviewer.v1.md         # системный промпт Safety Reviewer
+  healthCoach.v1.md             # историческая версия (не активна)
+  healthCoach.v2.md             # историческая версия (не активна)
+  healthCoach.v3.md            # активная версия Health Coach (погода + guardrails внешних сервисов)
+  safetyReviewer.v1.md         # историческая версия (не активна)
+  safetyReviewer.v2.md         # активная версия Safety Reviewer (рубрика 5×0–2)
 data/
   profile.md                  # профиль пользователя (читается агентом на каждый запуск)
   log.md                      # дневник (сон, еда, тренировки)
