@@ -4,12 +4,12 @@ import { readFile } from 'fs/promises';
 import { join } from 'path';
 
 // Активные версии промптов. Смена значения подключает файл *.vX.md без правок кода.
-// coach: v2 — Health Coach работает через инструменты (function calling) и сам решает,
-// какие данные ему нужны (профиль, дневник, рецепты и т.д.).
+// coach: v3 — добавлены погода (город из профиля → геокодинг → прогноз) и guardrails
+// внешних сервисов (filesystem/notion).
 // reviewer: v2 — Safety Reviewer возвращает рубрику из 5 осей; score и вердикт
 // по порогу назначает harness (см. validateReview.normalizeReview).
 export const ACTIVE_PROMPTS = {
-  coach: 'v2',
+  coach: 'v3',
   reviewer: 'v2',
 } as const;
 
