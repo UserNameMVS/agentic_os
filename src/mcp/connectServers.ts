@@ -90,7 +90,9 @@ export async function connectConfiguredMcpServers(root = process.cwd()): Promise
   const activeClients = clients.filter((c) => activeServers.has(c.server));
   for (const failed of handle.failed) {
     const err = handle.errors.get(failed);
-    console.log(`⚠️  MCP: сервер не подключился (${err?.message ?? 'причина неизвестна'})`);
+    console.log(
+      `⚠️  MCP: сервер «${failed.name}» не подключился (${err?.message ?? 'причина неизвестна'})`
+    );
   }
 
   const markdown = clients.find((c) => c.name === MARKDOWN_HEALTH_NAME);
