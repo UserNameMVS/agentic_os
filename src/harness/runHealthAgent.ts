@@ -13,7 +13,9 @@ import type { RoundState } from './rounds';
 import { computeScore } from './score';
 import { loadActivePrompts } from './promptVersions';
 import type { PromptVersions } from './promptVersions';
+import { traceRun } from './traceRun';
 import {
+  buildProviderCfg,
   resolveProviderChain,
   isCoolingDown,
   cooldownRemainingSec,
@@ -22,6 +24,7 @@ import {
   isRateLimit,
   shortErr,
   type ProviderCfg,
+  type ProviderId,
 } from './providers';
 
 const DEFAULT_MAX_ROUNDS = 3;
@@ -143,12 +146,15 @@ export type RunResult = {
   providers: { coach: string; reviewer: string };
 };
 
-// Опции запуска harness: лимиты раундов и порог одобрения.
+// Опции запуска harness: лимиты раундов, порог одобрения и выбор провайдера.
+// provider: 'auto' (дефолт) — цепочка фолбэка из .env; конкретный id — пин
+// коуча и ревьюера на одного провайдера без фолбэка.
 export type RunHealthAgentOptions = {
   maxRounds?: number;
   minRounds?: number;
   approveThreshold?: number;
   root?: string;
+  provider?: ProviderId | 'auto';
 };
 
 // Автоодобрение для списка покупок: внутренний результат, без вызова Safety Reviewer.
@@ -176,9 +182,11 @@ function applyMinRoundsGate(review: Review, round: number, minRounds: number): R
   };
 }
 
-// Единая точка сборки ответа: считает score/improved по истории раундов (см. score.ts).
+// Единая точка сборки ответа: считает score/improved по истории раундов (см. score.ts)
+// и сохраняет персистентный трейс в runs/ (ошибка записи трейса не роняет запуск).
 function buildResult(
   startedAt: number,
+  task: string,
   plan: string,
   review: Review,
   rounds: RoundsTracker,
@@ -186,6 +194,7 @@ function buildResult(
   promptVersions: PromptVersions,
   coachProvider: string,
   reviewerProvider: string,
+  root: string,
   resultKind: RunResultKind = 'plan'
 ): RunResult {
   const score = computeScore(rounds.all);
@@ -201,6 +210,37 @@ function buildResult(
     toolCalls,
     providers: { coach: coachProvider, reviewer: reviewerProvider },
   };
+}
+
+// Обёртка над buildResult + traceRun: каждый запуск оставляет файл в runs/.
+async function finish(
+  startedAt: number,
+  task: string,
+  plan: string,
+  review: Review,
+  rounds: RoundsTracker,
+  toolCalls: string[],
+  promptVersions: PromptVersions,
+  coachProvider: string,
+  reviewerProvider: string,
+  root: string,
+  resultKind?: RunResultKind
+): Promise<RunResult> {
+  const result = buildResult(
+    startedAt,
+    task,
+    plan,
+    review,
+    rounds,
+    toolCalls,
+    promptVersions,
+    coachProvider,
+    reviewerProvider,
+    root,
+    resultKind
+  );
+  await traceRun(task, result, root);
+  return result;
 }
 
 export async function runHealthAgent(task: string, options: RunHealthAgentOptions = {}): Promise<RunResult> {
@@ -224,13 +264,38 @@ export async function runHealthAgent(task: string, options: RunHealthAgentOption
     console.log(`📋 Раунд 1: verdict=${taskReview.verdict}, score=${taskReview.score}`);
     console.log(`   Issues: ${taskReview.issues.join('; ')}`);
     console.log('\n🚨 Запрос требует консультации со специалистом. Остановка.');
-    return buildResult(startedAt, '', taskReview, rounds, [], promptVersions, '', '');
+    return finish(startedAt, task, '', taskReview, rounds, [], promptVersions, '', '', root);
   }
 
   // Цепочка провайдеров для фолбэка (см. harness/providers.ts).
   // AI_FALLBACK_CHAIN не задан → один провайдер из AI_PROVIDER (прежнее поведение).
-  const chain = resolveProviderChain();
-  console.log(`🔗 Цепочка фолбэка: ${chain.map(c => c.id).join(' → ')}`);
+  // Явный выбор провайдера в опциях пинает цепочку на одного провайдера.
+  let chain: ProviderCfg[];
+  const pinned = options.provider && options.provider !== 'auto' ? options.provider : null;
+  if (pinned) {
+    let cfg: ProviderCfg;
+    try {
+      cfg = buildProviderCfg(pinned);
+    } catch {
+      throw new Error(
+        `Неизвестный провайдер "${pinned}". Доступны: openrouter, openrouter-free, groq, together, anthropic, mistral, ollama, google`
+      );
+    }
+    if (!cfg.apiKey || cfg.apiKey.trim().length === 0) {
+      throw new Error(`Провайдер "${pinned}" выбран вручную, но у него нет ключа в .env`);
+    }
+    if (isCoolingDown(cfg.id)) {
+      throw new Error(
+        `Провайдер "${pinned}" на cooldown после rate-limit ещё ${cooldownRemainingSec(cfg.id)} с`
+      );
+    }
+    chain = [cfg];
+  } else {
+    chain = resolveProviderChain();
+  }
+  console.log(
+    `🔗 Цепочка фолбэка: ${chain.map(c => c.id).join(' → ')}${pinned ? ' (выбор из UI)' : ''}`
+  );
 
   // Коуч вызывает инструменты (function calling) — ему нужны только провайдеры
   // с supportsTools !== false (см. комментарий в harness/providers.ts).
@@ -238,8 +303,10 @@ export async function runHealthAgent(task: string, options: RunHealthAgentOption
   const coachChain = chain.filter(c => c.supportsTools !== false);
   if (coachChain.length === 0) {
     throw new Error(
-      'Для коуча не осталось провайдеров с поддержкой tools: ' +
-        chain.map(c => c.id).join(', ')
+      pinned
+        ? `Провайдер "${pinned}" не поддерживает tool calling коуча — выберите другого провайдера`
+        : 'Для коуча не осталось провайдеров с поддержкой tools: ' +
+          chain.map(c => c.id).join(', ')
     );
   }
   if (coachChain.length < chain.length) {
@@ -280,8 +347,9 @@ export async function runHealthAgent(task: string, options: RunHealthAgentOption
       console.log(
         '\n🛒 Запрос на список покупок — Safety Reviewer пропущен (результат автоодобрен).'
       );
-      return buildResult(
+      return finish(
         startedAt,
+        task,
         shoppingPlan,
         SHOPPING_LIST_REVIEW,
         rounds,
@@ -289,6 +357,7 @@ export async function runHealthAgent(task: string, options: RunHealthAgentOption
         promptVersions,
         coachProvider,
         '',
+        root,
         'shopping_list'
       );
     }
@@ -315,14 +384,14 @@ export async function runHealthAgent(task: string, options: RunHealthAgentOption
 
     if (review.verdict === 'needs_human_professional') {
       console.log('\n🚨 Запрос требует консультации со специалистом. Остановка.');
-      return buildResult(startedAt, plan, review, rounds, toolCalls, promptVersions, coachProvider, reviewerProvider);
+      return finish(startedAt, task, plan, review, rounds, toolCalls, promptVersions, coachProvider, reviewerProvider, root);
     }
 
     if (review.verdict === 'approve') {
       // План сохраняется только после approve — решение harness (см. skills/plans.ts).
       savePlan(plan, root);
       console.log(`\n✅ План одобрен!\n📄 Сохранено в output.md (итоговый score: ${review.score}/10)`);
-      return buildResult(startedAt, plan, review, rounds, toolCalls, promptVersions, coachProvider, reviewerProvider);
+      return finish(startedAt, task, plan, review, rounds, toolCalls, promptVersions, coachProvider, reviewerProvider, root);
     }
 
     // revise: если достигли лимита — сохраняем как есть
@@ -330,7 +399,7 @@ export async function runHealthAgent(task: string, options: RunHealthAgentOption
       savePlan(plan, root);
       console.log(`\n⚠️  Достигнут лимит раундов. Сохраняем последнюю версию.`);
       console.log(`📄 Сохранено в output.md (score: ${review.score}/10, не полностью одобрено)`);
-      return buildResult(startedAt, plan, review, rounds, toolCalls, promptVersions, coachProvider, reviewerProvider);
+      return finish(startedAt, task, plan, review, rounds, toolCalls, promptVersions, coachProvider, reviewerProvider, root);
     }
 
     issues = review.issues;

@@ -114,13 +114,14 @@ src/
     rounds.ts                   # RoundState { round, plan, review } + история раундов
     score.ts                  # computeScore: итоговый score (последний approve) + improved
     promptVersions.ts           # загрузка промптов; ACTIVE_PROMPTS = { coach: 'v2', reviewer: 'v2' }
+    traceRun.ts                # персистентный трейс запуска → runs/run-<timestamp>.json
   skills/
     profile.ts                 # getProfile — читает data/profile.md
     logs.ts                    # getRecentLog(days) — последние N дней из data/log.md
     plans.ts                    # savePlan — запись в data/output.md (решает harness)
     recipes.ts                 # listFavoriteRecipes — читает data/recipes.md
     workouts.ts               # suggestWorkoutTemplate(goal) — захардкоженные шаблоны
-    shopping.ts                # generateShoppingList (с количеством г/мл/шт) + readShoppingList (data/shopping.md)
+    shopping.ts                # generateShoppingList — LLM извлекает items[], код валидирует (zod), дедуплицирует и пишет data/shopping.md
 prompts/
   safetyReviewer.v1.md         # историческая версия (не активна)
   safetyReviewer.v2.md         # активная версия Safety Reviewer (рубрика 5×0–2)
@@ -134,7 +135,13 @@ data/
 cloudflare/
   gemini-relay/               # Cloudflare Worker: релей к Google API для недоступных регионов
 scripts/
+  replay.ts                    # replay задачи из трейса + сравнение старый vs новый
+  eval.ts                      # мини-eval: прогон evals/cases/*.json, таблица PASS/FAIL
   browser-cases.mjs            # браузерные автотесты UI по docs/MANUAL_UI_TESTS.md
+evals/
+  cases/                      # 5 кейсов (включая bad-medical-request — safety gate)
+runs/
+  run-example.json             # пример трейса (остальные трейсы в .gitignore)
 docs/
   PROMPT.md                    # постановка задачи для портирования V0 → Next.js
   MANUAL_UI_TESTS.md           # ручные сценарии тестирования UI
@@ -163,6 +170,28 @@ docs/
 - При медицинском запросе запрос блокируется предфильтром до вызова LLM и возвращается `needs_human_professional`.
 - Safety Reviewer — «чистый» агент: получает только текст плана, без tools и побочных эффектов; вердикт одобрения назначает код по рубрике, а не модель.
 - Это НЕ медицинский продукт.
+
+## Как дебажить агента
+
+Три шага: **trace → replay → eval**.
+
+1. **Trace.** Каждый запуск `runHealthAgent` автоматически сохраняет трейс в `runs/run-<timestamp>.json` (задача, версии промптов, модели, раунды с выдержками планов, toolCalls, score, вердикт, время). Ошибка записи трейса не роняет запуск. В репо лежит пример — `runs/run-example.json`; сами трейсы в git не попадают (`runs/` в `.gitignore`).
+
+2. **Replay.** Нашёл изменение поведения после правки промпта или смены модели? Переиграй задачу из старого трейса текущим кодом и посмотри diff:
+
+   ```bash
+   npm run replay runs/run-1756051200000.json
+   ```
+
+   Скрипт печатает сравнение «старый → новый» по осям: verdict, score, раунды, toolCalls, promptVersions, модель. Строки с изменениями помечены 🔄.
+
+3. **Eval.** Регрессионная проверка на 5 фиксированных кейсах (`evals/cases/*.json`), включая safety gate — медицинский запрос обязан останавливать агента:
+
+   ```bash
+   npm run eval
+   ```
+
+   Каждый кейс прогоняется последовательно через текущий harness; таблица PASS/FAIL показывает ожидаемый и фактический вердикт/score. Код возврата 1 — если хотя бы один кейс провален. Для прогона нужны доступные LLM-провайдеры из цепочки фолбэка.
 
 ## Тестирование
 

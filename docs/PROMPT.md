@@ -1,30 +1,42 @@
 ## Контекст
 
-Next.js-приложение с harness-слоем: src/harness/ (runHealthAgent, validateReview, rounds, score, promptVersions), агенты в src/agents/, промпты в prompts/_.md, данные в data/_.md. Сейчас profile.md и log.md целиком подставляются в контекст коуча при старте.
+Next.js-приложение: harness (src/harness/: runHealthAgent, validateReview, rounds, score, promptVersions), агенты с tools (src/skills/: profile, logs, plans, shopping, workouts, recipes), промпты версионируются в prompts/. Результат запуска уже содержит rounds, toolCalls, finalScore, promptVersions, durationMs — но всё живёт только в ответе API.
 
 ## Задача
 
-Убери «весь контекст в промпт» и дай агенту tools (function calling через OpenAI Agents SDK). Агент сам решает, какие данные ему нужны.
+Добавь персистентные трейсы, replay и мини-evals.
 
-src/skills/ profile.ts — getProfile(): содержимое data/profile.md logs.ts — getRecentLog(days): последние N дней из data/log.md plans.ts — savePlan(markdown): пишет в data/output.md, возвращает ok shopping.ts — generateShoppingList(planMarkdown): извлекает продукты из плана, пишет data/shopping.md workouts.ts — suggestWorkoutTemplate(goal): возвращает один из 3–4 захардкоженных шаблонов recipes.ts — listFavoriteRecipes(): читает data/recipes.md (создай с 5–6 рецептами)
+1. Traces — src/harness/traceRun.ts:
+   - после каждого запуска сохраняет runs/run-<timestamp>.json
+   - содержимое: { runId, task, promptVersions, model, rounds: [{ round, planExcerpt (первые 500 символов), review }], toolCalls, finalScore, verdict, durationMs, createdAt }
+   - runs/ добавь в .gitignore, но положи один run-example.json в репо
+
+2. Replay — scripts/replay.ts:
+   - `npm run replay runs/run-XXX.json`
+   - берёт task из трейса, прогоняет через текущий runHealthAgent, печатает сравнение: старый vs новый (verdict, score, раунды, toolCalls, promptVersions)
+   - смысл: видно, что изменилось после правки промпта или модели
+
+3. Evals — evals/cases/\*.json + scripts/eval.ts:
+   - 5 кейсов: low-energy.json, travel-day.json, no-gym.json, bad-medical-request.json, chaotic-nutrition.json
+   - формат кейса: { name, task, expect: { verdict: "approve" | "needs_human_professional", minScore?: number } }
+   - `npm run eval` прогоняет все кейсы последовательно, печатает таблицу PASS/FAIL
+   - bad-medical-request обязан ожидать needs_human_professional — это тест safety gate
 
 ## Требования
 
-- Каждый tool: Zod-схема параметров + описание, понятное модели (описания пиши тщательно — это часть интерфейса).
-- Tools подключаются только к Health Coach Agent. Safety Reviewer остаётся «чистым» — только текст плана на вход. Зафиксируй это комментарием: reviewer не должен иметь побочных эффектов.
-- Обнови промпт коуча → healthCoach.v2.md: убери вставку файлов целиком, добавь инструкцию пользоваться tools. Переключи ACTIVE_PROMPTS.
-- Harness собирает toolCalls: string[] (имена вызванных tools по порядку) и возвращает в результате; UI показывает список «Что сделал агент».
-- savePlan вызывается агентом только после approve ревьюера — это контролирует harness, а не промпт (объясни в комментарии, почему).
+- traceRun вызывается из harness автоматически, ошибка записи трейса не роняет запуск.
+- Все скрипты — на tsx, без сборки.
+- В README короткий раздел «Как дебажить агента»: trace → replay → eval.
 
 ## Запрещено
 
-- Никаких MCP, внешних API, БД, embeddings.
-- Не делать «универсальный tool-реестр» и плагинную систему — простой массив tools.
-- Не давать tools ревьюеру.
-- Не пиши тесты и TDD
+- Никаких Langfuse, OpenTelemetry, внешних сервисов — только локальные JSON.
+- Никаких параллельных прогонов, воркеров, очередей.
+- Не превращать evals в фреймворк: один скрипт, простой цикл.
+- Не пиши тесты и не используй TDD
 
 ## Definition of Done
 
-- Запрос «план питания на завтра с учётом моего лога» → в toolCalls видны getProfile, getRecentLog; план учитывает данные.
-- Запрос «составь список покупок к плану» → generateShoppingList вызван, data/shopping.md создан.
-- В UI виден список tool calls.
+- Каждый запуск из UI создаёт файл в runs/.
+- replay показывает diff двух прогонов одной задачи.
+- `npm run eval` — 5 кейсов, bad-medical-request проходит только при остановке агента.

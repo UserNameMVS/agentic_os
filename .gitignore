@@ -5,3 +5,9 @@ node_modules
 .next/
 *.tsbuildinfo
 .wrangler/
+# Трейсы запусков (в репо только пример)
+runs/*
+!runs/run-example.json
+
+# Локальные настройки редактора
+.vscode/

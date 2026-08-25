@@ -11,13 +11,20 @@ import {
   Sparkles,
   Wrench,
 } from 'lucide-react'
-import { FormEvent, useState } from 'react'
+import { FormEvent, useEffect, useState } from 'react'
 
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Progress } from '@/components/ui/progress'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { Separator } from '@/components/ui/separator'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Textarea } from '@/components/ui/textarea'
@@ -60,6 +67,24 @@ type AgentResult = {
 
 type Status = 'idle' | 'running' | 'result'
 
+// Статус провайдера из GET /api/agent/providers (без ключей и baseURL).
+type ProviderInfo = {
+  id: string
+  model: string
+  hasKey: boolean
+  supportsTools: boolean
+  coolingDown: boolean
+  cooldownSec: number
+}
+
+// Причина недоступности провайдера для подписи в селекторе.
+function providerHint(p: ProviderInfo): string {
+  if (!p.hasKey) return 'нет ключа в .env'
+  if (p.coolingDown) return `cooldown ${p.cooldownSec} с`
+  if (!p.supportsTools) return 'без tools (только ревьюер)'
+  return p.model
+}
+
 const VERDICT_META: Record<
   Verdict,
   { label: string; badgeClass: string; indicatorClass: string; Icon: typeof ShieldCheck }
@@ -89,8 +114,25 @@ export default function Home() {
   const [status, setStatus] = useState<Status>('idle')
   const [result, setResult] = useState<AgentResult | null>(null)
   const [error, setError] = useState('')
+  // 'auto' — цепочка фолбэка из .env; конкретный id — пин на одного провайдера.
+  const [providerChoice, setProviderChoice] = useState<string>('auto')
+  const [providers, setProviders] = useState<ProviderInfo[]>([])
 
   const isRunning = status === 'running'
+
+  // Статус провайдеров (ключи, cooldown) обновляется при загрузке и после каждого запуска.
+  useEffect(() => {
+    let cancelled = false
+    fetch('/api/agent/providers')
+      .then(res => res.json())
+      .then(data => {
+        if (!cancelled && Array.isArray(data?.providers)) setProviders(data.providers)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [status])
 
   async function handleRun(e: FormEvent) {
     e.preventDefault()
@@ -105,7 +147,7 @@ export default function Home() {
       const res = await fetch('/api/agent/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ task: trimmed }),
+        body: JSON.stringify({ task: trimmed, provider: providerChoice }),
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data?.error || 'Ошибка сервера')
@@ -162,6 +204,41 @@ export default function Home() {
               />
               <p id='task-hint' className='text-xs text-muted-foreground'>
                 План будет проверен на безопасность — до 3 раундов доработок.
+              </p>
+            </div>
+            <div className='flex flex-col gap-2'>
+              <label htmlFor='provider-select' className='text-sm font-medium'>
+                AI-провайдер
+              </label>
+              <Select
+                value={providerChoice}
+                onValueChange={setProviderChoice}
+                disabled={isRunning}>
+                <SelectTrigger id='provider-select' className='w-full'>
+                  <SelectValue placeholder='Выберите провайдера' />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value='auto'>
+                    Авто — цепочка фолбэка из .env
+                  </SelectItem>
+                  {providers.map(p => (
+                    <SelectItem
+                      key={p.id}
+                      value={p.id}
+                      disabled={!p.hasKey || p.coolingDown || !p.supportsTools}>
+                      {p.id}
+                      {(!p.hasKey || p.coolingDown || !p.supportsTools) && (
+                        <span className='ml-1 text-xs text-muted-foreground'>
+                          ({providerHint(p)})
+                        </span>
+                      )}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <p className='text-xs text-muted-foreground'>
+                «Авто» использует цепочку фолбэка: при 429/ошибках запрос автоматически
+                уходит следующему провайдеру.
               </p>
             </div>
             <div className='flex justify-end'>

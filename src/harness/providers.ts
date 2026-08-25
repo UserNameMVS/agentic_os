@@ -164,6 +164,47 @@ export function resolveProviderChain(): ProviderCfg[] {
   return chain;
 }
 
+// Публичная информация о провайдере для UI (без ключей и baseURL).
+export interface ProviderInfo {
+  id: ProviderId;
+  model: string;
+  // false = в .env нет ключа — провайдер недоступен.
+  hasKey: boolean;
+  // false = провайдер не умеет tool calling коуча (сейчас только mistral).
+  supportsTools: boolean;
+  // Провайдер на cooldown после 429.
+  coolingDown: boolean;
+  cooldownSec: number;
+}
+
+const ALL_PROVIDER_IDS: ProviderId[] = [
+  'openrouter',
+  'openrouter-free',
+  'groq',
+  'together',
+  'anthropic',
+  'ollama',
+  'mistral',
+  'google',
+];
+
+// Список всех провайдеров со статусом доступности — источник данных
+// для GET /api/agent/providers. Секреты не раскрывает.
+export function listProviders(): ProviderInfo[] {
+  return ALL_PROVIDER_IDS.map(id => {
+    const cfg = buildProviderCfg(id);
+    const coolingDown = isCoolingDown(cfg.id);
+    return {
+      id,
+      model: cfg.model,
+      hasKey: cfg.apiKey.trim().length > 0,
+      supportsTools: cfg.supportsTools !== false,
+      coolingDown,
+      cooldownSec: cooldownRemainingSec(cfg.id),
+    };
+  });
+}
+
 // --- Cooldown после исчерпания квоты ---
 
 const COOLDOWN_MS = 10 * 60 * 1000; // 10 минут: покрывает поминутные лимиты и даёт остыть дневным
@@ -194,6 +235,13 @@ export function markRateLimitCooldown(id: ProviderId): void {
 // Фолбэк — на временные проблемы (квота, 5xx, сеть), мёртвую аутентификацию
 // и исчерпанные кредиты (402). НЕ фолбэк — на 400 (наши ошибки: схема
 // инструмента/запроса), их надо видеть и чинить.
+//
+// Нюанс: у ai-sdk есть собственные внутренние ретраи (generateText, maxRetries=2).
+// Исчерпав их, он бросает НОВЫЙ Error с сообщением «Failed after N attempts.
+// Last error: …» — statusCode исходной ошибки при этом теряется. Внутрь этой
+// обёртки попадают только ретрайбельные ошибки (429/5xx/сеть), а нефолбэкаемые
+// помечаются отдельной формулировкой «…with non-retryable error», поэтому
+// такую обёртку можно смело отправлять по цепочке.
 export function isFallbackable(err: unknown): boolean {
   const status = (err as { statusCode?: number })?.statusCode;
   if (typeof status === 'number') {
@@ -203,7 +251,11 @@ export function isFallbackable(err: unknown): boolean {
   }
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
   return (
+    // Обёртка ai-sdk после исчерпания внутренних ретраев (ретрайбельная ветка).
+    /failed after \d+ attempts\. last error:/.test(msg) ||
+    // Квоты и лимиты, включая формулировку Groq про TPM без слова «rate limit».
     /\b429\b|rate.?limit|too many requests|quota/.test(msg) ||
+    /tokens? per minute|\btpm\b/.test(msg) ||
     /\b40[123]\b|unauthorized|forbidden|invalid api key|payment required/.test(msg) ||
     /\b5\d{2}\b|bad gateway|service unavailable|internal server error/.test(msg) ||
     /fetch failed|econnrefused|etimedout|enotfound|socket hang up|terminated|network/.test(msg)

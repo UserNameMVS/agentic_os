@@ -49,7 +49,7 @@ src/
     profile.ts                # getProfile + getProfileTool (читает data/profile.md)
     logs.ts                   # getRecentLog(days) + getRecentLogTool (последние N дней из data/log.md)
     plans.ts                  # savePlan(markdown) — вызывает только harness после approve, не tool
-    shopping.ts               # generateShoppingList(plan) с количеством (г/мл/шт) + readShoppingList (data/shopping.md)
+    shopping.ts               # generateShoppingList — модель передаёт items[] из плана, код валидирует (zod) и пишет data/shopping.md + readShoppingList
     workouts.ts               # suggestWorkoutTemplate(goal) + tool (захардкоженные шаблоны)
     recipes.ts                # listFavoriteRecipes + tool (читает data/recipes.md)
 prompts/

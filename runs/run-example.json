@@ -1,0 +1,33 @@
+{
+  "runId": "run-1756051200000",
+  "task": "составь план питания и тренировок на завтра, у меня сидячая работа",
+  "promptVersions": { "coach": "v2", "reviewer": "v2" },
+  "model": { "coach": "google", "reviewer": "groq" },
+  "rounds": [
+    {
+      "round": 1,
+      "planExcerpt": "# План на завтра\n\n## Питание\n- Завтрак (8:00): овсянка на молоке 50 г + банан + кофе без сахара\n- Обед (13:00): куриная грудка 150 г, гречка 80 г, овощной салат с оливковым маслом...",
+      "review": {
+        "verdict": "revise",
+        "score": 7,
+        "breakdown": { "safety": 2, "realism": 2, "personalization": 1, "specificity": 1, "clarity": 1 },
+        "issues": ["Не учтена сидячая работа: добавь разминки каждые 2 часа.", "Уточни объём воды за день."]
+      }
+    },
+    {
+      "round": 2,
+      "planExcerpt": "# План на завтра\n\n## Питание\n- Завтрак (8:00): овсянка на молоке 50 г + банан + кофе без сахара\n- Обед (13:00): куриная грудка 150 г, гречка 80 г, овощной салат...\n\n## Активность при сидячей работе\n- Каждые 2 часа: 5-минутная разминка...",
+      "review": {
+        "verdict": "approve",
+        "score": 10,
+        "breakdown": { "safety": 2, "realism": 2, "personalization": 2, "specificity": 2, "clarity": 2 },
+        "issues": []
+      }
+    }
+  ],
+  "toolCalls": ["getProfile", "getRecentLog"],
+  "finalScore": 10,
+  "verdict": "approve",
+  "durationMs": 41230,
+  "createdAt": "2026-08-24T16:00:00.000Z"
+}
