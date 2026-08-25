@@ -1,37 +1,55 @@
-// Демо MCP-сервера: подключается как клиент и печатает его tools и resources.
+// Демо принципа «интеграция = конфиг»: инспектор читает тот же
+// src/mcp/servers.config.ts, что и harness, и печатает статус каждого сервера.
 //
 // Использование: npm run mcp:inspect
-// Альтернатива для ручной игры — MCP Inspector:
-//   npx @modelcontextprotocol/inspector npm run mcp:server-raw
-// (см. README, раздел «MCP»).
-import { createMarkdownMcpServer } from '../src/mcp/markdownClient';
+import type { MCPServerStdio } from '@openai/agents';
+
+import { createConfiguredMcpClients, isConfigEnabled } from '../src/mcp/connectServers';
+import { MCP_SERVERS } from '../src/mcp/servers.config';
+
+async function inspect(server: MCPServerStdio): Promise<void> {
+  await server.connect();
+  const tools = await server.listTools();
+  console.log(`  🛠️  Инструменты (${tools.length}):`);
+  for (const t of tools) {
+    console.log(`    • ${t.name} — ${(t.description ?? '').split('\n')[0]}`);
+  }
+
+  // Ресурсы есть только у markdown-health; у остальных просто пусто.
+  try {
+    const resources = await server.listResources();
+    if (resources.resources.length > 0) {
+      console.log(
+        `  📚 Ресурсы (${resources.resources.length}): ${resources.resources.map((r) => r.uri).join(', ')}`
+      );
+    }
+  } catch {
+    // Сервер без resources — нормально.
+  }
+  await server.close();
+}
 
 async function main(): Promise<void> {
-  const server = createMarkdownMcpServer();
-  console.log('🔌 Подключаюсь к markdown-health (stdio)...');
-  await server.connect();
-
-  const tools = await server.listTools();
-  console.log(`\n🛠️  Инструменты (${tools.length}):`);
-  for (const t of tools) {
-    console.log(`  • ${t.name} — ${(t.description ?? '').split('\n')[0]}`);
-    console.log(`    параметры: ${JSON.stringify(t.inputSchema)}`);
+  // Клиенты создаются один раз; подключаем и осматриваем по очереди.
+  const clients = createConfiguredMcpClients();
+  for (const config of MCP_SERVERS) {
+    console.log(`\n=== ${config.name} ===`);
+    if (!isConfigEnabled(config)) {
+      const why = config.enableWhenEnv
+        ? `enabled: false, нужен ${config.enableWhenEnv} в .env`
+        : 'enabled: false';
+      console.log(`⏭️  Пропущен (${why})`);
+      continue;
+    }
+    const client = clients.find((c) => c.name === config.name)!;
+    try {
+      console.log('🔌 Подключаюсь…');
+      await inspect(client.server);
+      console.log('✅ OK');
+    } catch (err) {
+      console.log(`🚨 Не подключился: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
-
-  const resources = await server.listResources();
-  console.log(`\n📚 Ресурсы (${resources.resources.length}):`);
-  for (const r of resources.resources) {
-    // Читаем каждый ресурс и печатаем превью — видно, что за данными стоит URI.
-    const read = await server.readResource(r.uri);
-    const first = read.contents[0];
-    const text = first && 'text' in first ? String(first.text) : '';
-    const preview = text.replace(/\s+/g, ' ').trim().slice(0, 96);
-    console.log(`  • ${r.uri}${r.name ? ` (${r.name})` : ''}`);
-    console.log(`    ${preview ? `${preview}…` : '(пусто)'}`);
-  }
-
-  await server.close();
-  console.log('\n✅ Соединение закрыто.');
 }
 
 main().catch((err) => {
