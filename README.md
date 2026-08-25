@@ -45,7 +45,7 @@ npm run dev
   "finalScore": 8,
   "improved": true,
   "promptVersions": { "coach": "v2", "reviewer": "v2" },
-  "toolCalls": ["getProfile", "getRecentLog"],
+  "toolCalls": ["read_profile", "read_recent_log", "suggestWorkoutTemplate"],
   "providers": { "coach": "openrouter", "reviewer": "groq" },
   "durationMs": 12345
 }
@@ -81,16 +81,43 @@ User Input (task)
 runHealthAgent(task, opts)
     ├── Предфильтр (regex) ─── блокирует медицинские запросы до вызова LLM
     ├── promptVersions ─────── async-загрузка активных промптов из prompts/*.md
-    ├── Health Coach (tools) ─ генерирует план через function calling
+    ├── MCP markdown-health ─── stdio-процесс над data/*.md (запускает и закрывает harness)
+    ├── Health Coach (tools) ─ генерирует план: локальные tools + MCP tools через mcpServers
     ├── Safety Reviewer ────── возвращает breakdown 5×0–2; вердикт по порогу назначает harness
     └── approve / revise (до maxRounds) / needs_human_professional
         ↓
-        · approve ───────────────────► savePlan в data/output.md (решает harness)
+        · approve ───────────────────► save_health_plan (MCP) → data/output.md (решает harness)
         · запрос покупок + generateShoppingList ─► resultKind "shopping_list"
     ↓
 Ответ { resultKind, plan, review, rounds, finalScore, improved, toolCalls, providers, durationMs }
     → UI
 ```
+
+## До MCP / После MCP
+
+**До MCP.** Каждая интеграция с данными делалась руками: пишешь функцию чтения файла, оборачиваешь её в `tool()` из Agents SDK, придумываешь описание для модели, добавляешь в `COACH_TOOLS` — и повторяешь для каждого следующего источника данных. Хочешь переиспользовать те же данные вне агента — копируй код или дёргай функции напрямую.
+
+**После MCP.** Данные открыты стандартным сервером `markdown-health` (`src/mcp/markdownHealthServer.ts`, транспорт stdio). Новые данные = новый tool или resource на сервере:
+
+| Tool | Ресурс | Данные |
+|------|--------|--------|
+| `read_profile` | `profile://me` | data/profile.md |
+| `read_recent_logs { days }` | `logs://recent` | data/log.md |
+| `append_daily_log { entry }` | — | data/log.md |
+| `save_health_plan { markdown }` | `plans://latest` | data/output.md |
+| `list_recipes` | `recipes://all` | data/recipes.md |
+
+Агенту ничего не надо «переписывать»: harness подключает сервер через `mcpServers` агента (`src/mcp/markdownClient.ts`) — SDK сам превращает MCP-tools в обычные function calls. В трейсе имена MCP-tools попадают в тот же `toolCalls`: для агента это такие же инструменты, как локальные.
+
+Намеренно оставлены **локальные tools** (фабрика `createLocalCoachTools(root)` в `src/skills/index.ts`): `generateShoppingList` (LLM извлекает items, код валидирует zod'ом), `suggestWorkoutTemplate`, `readLastApprovedPlan` — наглядный контраст «локальный tool vs MCP tool». Бизнес-правила (score, валидация ревью, решение о сохранении плана) остаются в harness — в MCP ушла только работа с данными. Модели не доступен `save_health_plan`: он скрыт toolFilter'ом на подключении коуча, запись плана выполняет harness через то же соединение.
+
+Посмотреть tools/resources сервера:
+
+```bash
+npm run mcp:inspect
+```
+
+Или вручную через MCP Inspector: `npx @modelcontextprotocol/inspector node --import tsx src/mcp/markdownHealthServer.ts`.
 
 ## Структура
 
@@ -105,8 +132,11 @@ lib/
   utils.ts                      # cn() — merge классов (clsx + tailwind-merge)
 src/
   agents/
-    healthCoach.ts              # buildCoachAgent + runCoach — OpenAI Agents SDK, function calling
+    healthCoach.ts              # buildCoachAgent (+ mcpServers) + runCoach — OpenAI Agents SDK
     safetyReviewer.ts          # askReviewer — «чистый» агент: только текст плана, без tools
+  mcp/
+    markdownHealthServer.ts     # MCP-сервер над data/*.md: 5 tools + 4 resources (stdio)
+    markdownClient.ts           # клиентская фабрика: спавн процесса, connect/close в harness
   harness/
     runHealthAgent.ts           # оркестратор, предфильтр, фолбэк-вызовы, resultKind
     providers.ts                # реестр провайдеров + AI_FALLBACK_CHAIN (cooldown после 429)
@@ -116,12 +146,14 @@ src/
     promptVersions.ts           # загрузка промптов; ACTIVE_PROMPTS = { coach: 'v2', reviewer: 'v2' }
     traceRun.ts                # персистентный трейс запуска → runs/run-<timestamp>.json
   skills/
-    profile.ts                 # getProfile — читает data/profile.md
-    logs.ts                    # getRecentLog(days) — последние N дней из data/log.md
-    plans.ts                    # savePlan — запись в data/output.md (решает harness)
-    recipes.ts                 # listFavoriteRecipes — читает data/recipes.md
-    workouts.ts               # suggestWorkoutTemplate(goal) — захардкоженные шаблоны
-    shopping.ts                # generateShoppingList — LLM извлекает items[], код валидирует (zod), дедуплицирует и пишет data/shopping.md
+    index.ts                   # createLocalCoachTools(root) — фабрика локальных tools (shopping, workouts, lastPlan)
+    profile.ts                 # getProfile — логика чтения data/profile.md (отдаёт MCP-сервер)
+    logs.ts                    # getRecentLog(days) / appendDailyLog — data/log.md (MCP-сервер)
+    plans.ts                    # savePlan — запись в data/output.md (вызывает harness через MCP save_health_plan)
+    recipes.ts                 # listFavoriteRecipes — data/recipes.md (MCP-сервер)
+    lastPlan.ts                # readLastApprovedPlan + tool — локальный tool чтения последнего плана
+    workouts.ts               # suggestWorkoutTemplate(goal) — захардкоженные шаблоны (локальный tool)
+    shopping.ts                # generateShoppingList — LLM извлекает items[], код валидирует (zod), дедуплицирует и пишет data/shopping.md (локальный tool)
 prompts/
   safetyReviewer.v1.md         # историческая версия (не активна)
   safetyReviewer.v2.md         # активная версия Safety Reviewer (рубрика 5×0–2)
@@ -137,6 +169,7 @@ cloudflare/
 scripts/
   replay.ts                    # replay задачи из трейса + сравнение старый vs новый
   eval.ts                      # мини-eval: прогон evals/cases/*.json, таблица PASS/FAIL
+  mcp-inspect.ts               # демо MCP-сервера: печатает его tools и resources (npm run mcp:inspect)
   browser-cases.mjs            # браузерные автотесты UI по docs/MANUAL_UI_TESTS.md
 evals/
   cases/                      # 5 кейсов (включая bad-medical-request — safety gate)

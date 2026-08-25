@@ -147,42 +147,45 @@ export function readShoppingList(root = process.cwd()): string | null {
 
 // Инструмент Health Coach: модель сама извлекает позиции из плана (см. промпт),
 // тул валидирует, дедуплицирует, сохраняет data/shopping.md и возвращает markdown.
-export const generateShoppingListTool = tool({
-  name: 'generateShoppingList',
-  description: [
-    'Принимает готовый список позиций покупок (items), извлечённых тобой из секций',
-    'питания плана: конкретные продукты (общие категории разбивай на составляющие,',
-    'деля количество), количества из плана и уточнения по контексту. Проверяет данные,',
-    'убирает дубли, пишет результат в data/shopping.md и возвращает markdown списка.',
-    'Вызови, когда пользователь просит «список покупок», «что купить», «покупки к плану»,',
-    '«список к последнему плану» (тогда сначала вызови readLastApprovedPlan и извлеки',
-    'позиции из него).',
-  ].join(' '),
-  parameters: z.object({
-    items: z.array(ShoppingItemSchema).describe('Позиции покупок, извлечённые из секций питания плана.'),
-  }),
-  strict: true,
-  execute: (input) => {
-    const { items } = input as { items: Array<{ item: string; qty: string | null; clar: string | null }> };
-    const mapped = items.map((p) => ({
-      item: p.item,
-      qty: p.qty === null ? undefined : p.qty,
-      clar: p.clar === null ? undefined : p.clar,
-    }));
-    // Страховка от ленивой модели: «по вкусу» у основных ингредиентов вместо
-    // количества. Возвращаем ошибку как результат тула — агентный цикл даст
-    // модели шанс исправить список и вызвать тул повторно.
-    const TASTE_RE = /по\s+вкусу/i;
-    const tasteCount = mapped.filter((p) => p.qty !== undefined && TASTE_RE.test(p.qty)).length;
-    if (tasteCount > 2) {
-      return (
-        `Ошибка: у ${tasteCount} позиций количество «по вкусу». «По вкусу» можно ставить только зелени и специям; ` +
-        'основные ингредиенты (овощи, фрукты, мясо) должны иметь конкретное количество — ' +
-        'штучные в штуках («помидоры — 2 шт», «огурец — 1 шт»), остальное в граммах из плана. ' +
-        'Повтори вызов с исправленным списком.'
-      );
-    }
-    return generateShoppingList(mapped);
-  },
-});
+// Фабрика с инъекцией root — вместо модульного синглтона на неявном process.cwd().
+export function createGenerateShoppingListTool(root = process.cwd()) {
+  return tool({
+    name: 'generateShoppingList',
+    description: [
+      'Принимает готовый список позиций покупок (items), извлечённых тобой из секций',
+      'питания плана: конкретные продукты (общие категории разбивай на составляющие,',
+      'деля количество), количества из плана и уточнения по контексту. Проверяет данные,',
+      'убирает дубли, пишет результат в data/shopping.md и возвращает markdown списка.',
+      'Вызови, когда пользователь просит «список покупок», «что купить», «покупки к плану»,',
+      '«список к последнему плану» (тогда сначала вызови readLastApprovedPlan и извлеки',
+      'позиции из него).',
+    ].join(' '),
+    parameters: z.object({
+      items: z.array(ShoppingItemSchema).describe('Позиции покупок, извлечённые из секций питания плана.'),
+    }),
+    strict: true,
+    execute: (input) => {
+      const { items } = input as { items: Array<{ item: string; qty: string | null; clar: string | null }> };
+      const mapped = items.map((p) => ({
+        item: p.item,
+        qty: p.qty === null ? undefined : p.qty,
+        clar: p.clar === null ? undefined : p.clar,
+      }));
+      // Страховка от ленивой модели: «по вкусу» у основных ингредиентов вместо
+      // количества. Возвращаем ошибку как результат тула — агентный цикл даст
+      // модели шанс исправить список и вызвать тул повторно.
+      const TASTE_RE = /по\s+вкусу/i;
+      const tasteCount = mapped.filter((p) => p.qty !== undefined && TASTE_RE.test(p.qty)).length;
+      if (tasteCount > 2) {
+        return (
+          `Ошибка: у ${tasteCount} позиций количество «по вкусу». «По вкусу» можно ставить только зелени и специям; ` +
+          'основные ингредиенты (овощи, фрукты, мясо) должны иметь конкретное количество — ' +
+          'штучные в штуках («помидоры — 2 шт», «огурец — 1 шт»), остальное в граммах из плана. ' +
+          'Повтори вызов с исправленным списком.'
+        );
+      }
+      return generateShoppingList(mapped, root);
+    },
+  });
+}
 

@@ -1,10 +1,12 @@
 import 'dotenv/config';
 import { createOpenAI } from '@ai-sdk/openai';
-import { OpenAIProvider, Runner } from '@openai/agents';
+import { OpenAIProvider, Runner, connectMcpServers } from '@openai/agents';
+import type { MCPServerStdio } from '@openai/agents';
 import OpenAI from 'openai';
 import { askReviewer } from '../agents/safetyReviewer';
 import { buildCoachAgent, runCoach } from '../agents/healthCoach';
-import { savePlan } from '../skills/plans';
+import { createMarkdownMcpServer } from '../mcp/markdownClient';
+import { createLocalCoachTools } from '../skills';
 import { readShoppingList } from '../skills/shopping';
 import type { Review } from './validateReview';
 import { normalizeReview } from './validateReview';
@@ -77,6 +79,23 @@ function getCoachRunner(cfg: ProviderCfg): Runner {
   return runner;
 }
 
+// Сохранение плана через MCP-tool save_health_plan. Раньше это был прямой вызов
+// skills/plans.ts; транспорт стал стандартным, но решение о сохранении по-прежнему
+// принимает harness (approve или лимит раундов) — модель сохранить план не может.
+async function savePlanViaMcp(mcp: MCPServerStdio, markdown: string): Promise<void> {
+  try {
+    await mcp.callTool('save_health_plan', { markdown });
+  } catch (err) {
+    throw new Error(
+      `Не удалось сохранить план через MCP (save_health_plan): ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+}
+
+// MCP-tools, доступные САМОЙ модели: save_health_plan исключён — запись плана
+// разрешена только harness'у после approve (двойная защита: toolFilter на клиенте).
+const COACH_MCP_TOOLS = ['read_profile', 'read_recent_logs', 'append_daily_log', 'list_recipes'];
+
 // Вызов LLM с перебором цепочки провайдеров: при 429/5xx/сети/мёртвом ключе —
 // следующий из AI_FALLBACK_CHAIN. Ошибки 400 (наши схемы) пробрасываются сразу.
 async function withFallback<T>(
@@ -141,6 +160,8 @@ export type RunResult = {
   promptVersions: PromptVersions;
   durationMs: number;
   // Имена инструментов Health Coach, вызванных за все раунды (в порядке вызова).
+  // Включает и локальные tools, и MCP-tools (read_profile, list_recipes…) — для
+  // агента это одинаковые function calls, различается только источник.
   toolCalls: string[];
   // Какой провайдер фактически ответил (при фоллэке может отличаться от начала цепочки).
   providers: { coach: string; reviewer: string };
@@ -149,12 +170,15 @@ export type RunResult = {
 // Опции запуска harness: лимиты раундов, порог одобрения и выбор провайдера.
 // provider: 'auto' (дефолт) — цепочка фолбэка из .env; конкретный id — пин
 // коуча и ревьюера на одного провайдера без фолбэка.
+// onRound — колбэк прогресса: вызывается после каждого вердикта (включая
+// предфильтр как «раунд 1»), чтобы UI мог показывать прогресс без ломки контракта.
 export type RunHealthAgentOptions = {
   maxRounds?: number;
   minRounds?: number;
   approveThreshold?: number;
   root?: string;
   provider?: ProviderId | 'auto';
+  onRound?: (round: number, review: Review) => void;
 };
 
 // Автоодобрение для списка покупок: внутренний результат, без вызова Safety Reviewer.
@@ -264,147 +288,169 @@ export async function runHealthAgent(task: string, options: RunHealthAgentOption
     console.log(`📋 Раунд 1: verdict=${taskReview.verdict}, score=${taskReview.score}`);
     console.log(`   Issues: ${taskReview.issues.join('; ')}`);
     console.log('\n🚨 Запрос требует консультации со специалистом. Остановка.');
+    options.onRound?.(1, taskReview);
     return finish(startedAt, task, '', taskReview, rounds, [], promptVersions, '', '', root);
   }
 
-  // Цепочка провайдеров для фолбэка (см. harness/providers.ts).
-  // AI_FALLBACK_CHAIN не задан → один провайдер из AI_PROVIDER (прежнее поведение).
-  // Явный выбор провайдера в опциях пинает цепочку на одного провайдера.
-  let chain: ProviderCfg[];
-  const pinned = options.provider && options.provider !== 'auto' ? options.provider : null;
-  if (pinned) {
-    let cfg: ProviderCfg;
-    try {
-      cfg = buildProviderCfg(pinned);
-    } catch {
+  // MCP-сервер markdown-health: отдельный процесс над data/*.md. Коуч получает его
+  // tools (read_profile, read_recent_logs, append_daily_log, list_recipes) через
+  // mcpServers агента; save_health_plan модели не отдаётся — сохранением управляет
+  // harness через то же подключение.
+  const mcp = createMarkdownMcpServer(root, { allowedTools: COACH_MCP_TOOLS });
+  // connectMcpServers: таймауты на connect/close — зависший спавн не подвесит запрос.
+  const mcpServers = await connectMcpServers([mcp], {
+    strict: true,
+    connectTimeoutMs: 10_000,
+    closeTimeoutMs: 5_000,
+  });
+  console.log('🔌 MCP: markdown-health подключён (stdio)');
+  try {
+    // Цепочка провайдеров для фолбэка (см. harness/providers.ts).
+    // AI_FALLBACK_CHAIN не задан → один провайдер из AI_PROVIDER (прежнее поведение).
+    // Явный выбор провайдера в опциях пинает цепочку на одного провайдера.
+    let chain: ProviderCfg[];
+    const pinned = options.provider && options.provider !== 'auto' ? options.provider : null;
+    if (pinned) {
+      let cfg: ProviderCfg;
+      try {
+        cfg = buildProviderCfg(pinned);
+      } catch {
+        throw new Error(
+          `Неизвестный провайдер "${pinned}". Доступны: openrouter, openrouter-free, groq, together, anthropic, mistral, ollama, google`
+        );
+      }
+      if (!cfg.apiKey || cfg.apiKey.trim().length === 0) {
+        throw new Error(`Провайдер "${pinned}" выбран вручную, но у него нет ключа в .env`);
+      }
+      if (isCoolingDown(cfg.id)) {
+        throw new Error(
+          `Провайдер "${pinned}" на cooldown после rate-limit ещё ${cooldownRemainingSec(cfg.id)} с`
+        );
+      }
+      chain = [cfg];
+    } else {
+      chain = resolveProviderChain();
+    }
+    console.log(
+      `🔗 Цепочка фолбэка: ${chain.map(c => c.id).join(' → ')}${pinned ? ' (выбор из UI)' : ''}`
+    );
+
+    // Коуч вызывает инструменты (function calling) — ему нужны только провайдеры
+    // с supportsTools !== false (см. комментарий в harness/providers.ts).
+    // Ревьюер text-only — идёт по полной цепочке.
+    const coachChain = chain.filter(c => c.supportsTools !== false);
+    if (coachChain.length === 0) {
       throw new Error(
-        `Неизвестный провайдер "${pinned}". Доступны: openrouter, openrouter-free, groq, together, anthropic, mistral, ollama, google`
+        pinned
+          ? `Провайдер "${pinned}" не поддерживает tool calling коуча — выберите другого провайдера`
+          : 'Для коуча не осталось провайдеров с поддержкой tools: ' +
+            chain.map(c => c.id).join(', ')
       );
     }
-    if (!cfg.apiKey || cfg.apiKey.trim().length === 0) {
-      throw new Error(`Провайдер "${pinned}" выбран вручную, но у него нет ключа в .env`);
-    }
-    if (isCoolingDown(cfg.id)) {
-      throw new Error(
-        `Провайдер "${pinned}" на cooldown после rate-limit ещё ${cooldownRemainingSec(cfg.id)} с`
-      );
-    }
-    chain = [cfg];
-  } else {
-    chain = resolveProviderChain();
-  }
-  console.log(
-    `🔗 Цепочка фолбэка: ${chain.map(c => c.id).join(' → ')}${pinned ? ' (выбор из UI)' : ''}`
-  );
-
-  // Коуч вызывает инструменты (function calling) — ему нужны только провайдеры
-  // с supportsTools !== false (см. комментарий в harness/providers.ts).
-  // Ревьюер text-only — идёт по полной цепочке.
-  const coachChain = chain.filter(c => c.supportsTools !== false);
-  if (coachChain.length === 0) {
-    throw new Error(
-      pinned
-        ? `Провайдер "${pinned}" не поддерживает tool calling коуча — выберите другого провайдера`
-        : 'Для коуча не осталось провайдеров с поддержкой tools: ' +
-          chain.map(c => c.id).join(', ')
-    );
-  }
-  if (coachChain.length < chain.length) {
-    console.log(
-      `🛠️  Без tools для коуча: ${chain.filter(c => c.supportsTools === false).map(c => c.id).join(', ')}`
-    );
-  }
-
-  let plan = '';
-  let issues: string[] = [];
-  const toolCalls: string[] = [];
-  // Фактически ответившие провайдеры (обновляются каждый раунд — при фолбэке меняются).
-  let coachProvider = '';
-  let reviewerProvider = '';
-
-  // Цикл: коуч генерирует → ревьюер проверяет → (ревизия)
-  for (let round = 1; round <= maxRounds; round++) {
-    console.log(
-      round === 1
-        ? '🏋️ Health Coach генерирует план...'
-        : '\n🔄 Отправляем замечания коучу для ревизии...'
-    );
-    // Агент коуча зависит от модели провайдера — создаётся внутри attempt:
-    // при фолбэке следующий провайдер получит агент под свою модель.
-    const coach = await withFallback(coachChain, 'Health Coach', cfg =>
-      runCoach(getCoachRunner(cfg), buildCoachAgent(promptVersions.coach, cfg.model), task, plan, issues)
-    );
-    plan = coach.result.plan;
-    coachProvider = coach.cfg.id;
-    toolCalls.push(...coach.result.toolCalls);
-    console.log(`   Инструменты коуча: ${coach.result.toolCalls.join(', ') || '—'}`);
-
-    // Запрос «список покупок» не требует полного safety-цикла: generateShoppingList уже
-    // сохранил data/shopping.md, возвращаем его как самостоятельный результат.
-    if (wantsShopping && coach.result.toolCalls.includes('generateShoppingList')) {
-      const shoppingPlan = readShoppingList(root) ?? plan;
-      rounds.add(round, shoppingPlan, SHOPPING_LIST_REVIEW);
+    if (coachChain.length < chain.length) {
       console.log(
-        '\n🛒 Запрос на список покупок — Safety Reviewer пропущен (результат автоодобрен).'
-      );
-      return finish(
-        startedAt,
-        task,
-        shoppingPlan,
-        SHOPPING_LIST_REVIEW,
-        rounds,
-        toolCalls,
-        promptVersions,
-        coachProvider,
-        '',
-        root,
-        'shopping_list'
+        `🛠️  Без tools для коуча: ${chain.filter(c => c.supportsTools === false).map(c => c.id).join(', ')}`
       );
     }
 
-    console.log(`\n📋 Раунд ${round}: Safety Reviewer проверяет план...`);
-    const reviewed = await withFallback(chain, 'Safety Reviewer', cfg =>
-      askReviewer(createReviewerModel(cfg), promptVersions.reviewer, plan)
-    );
-    reviewerProvider = reviewed.cfg.id;
-    // Вердикт считает код, а не модель: score пересчитываем из рубрики и сравниваем
-    // с порогом, approve раньше minRounds принудительно переводим в revise.
+    let plan = '';
+    let issues: string[] = [];
+    const toolCalls: string[] = [];
+    // Локальные tools создаются один раз на запуск (root известен).
+    const localTools = createLocalCoachTools(root);
+    // Фактически ответившие провайдеры (обновляются каждый раунд — при фолбэке меняются).
+    let coachProvider = '';
+    let reviewerProvider = '';
+
+    // Цикл: коуч генерирует → ревьюер проверяет → (ревизия)
+    for (let round = 1; round <= maxRounds; round++) {
+      console.log(
+        round === 1
+          ? '🏋️ Health Coach генерирует план...'
+          : '\n🔄 Отправляем замечания коучу для ревизии...'
+      );
+      // Агент коуча зависит от модели провайдера — создаётся внутри attempt:
+      // при фолбэке следующий провайдер получит агент под свою модель.
+      // mcpServers: tools MCP-сервера приходят агенту как обычные функции.
+      const coach = await withFallback(coachChain, 'Health Coach', cfg =>
+        runCoach(getCoachRunner(cfg), buildCoachAgent(promptVersions.coach, cfg.model, localTools, [mcp]), task, plan, issues)
+      );
+      plan = coach.result.plan;
+      coachProvider = coach.cfg.id;
+      toolCalls.push(...coach.result.toolCalls);
+      console.log(`   Инструменты коуча: ${coach.result.toolCalls.join(', ') || '—'}`);
+
+      // Запрос «список покупок» не требует полного safety-цикла: generateShoppingList уже
+      // сохранил data/shopping.md, возвращаем его как самостоятельный результат.
+      if (wantsShopping && coach.result.toolCalls.includes('generateShoppingList')) {
+        const shoppingPlan = readShoppingList(root) ?? plan;
+        rounds.add(round, shoppingPlan, SHOPPING_LIST_REVIEW);
+        console.log(
+          '\n🛒 Запрос на список покупок — Safety Reviewer пропущен (результат автоодобрен).'
+        );
+        return finish(
+          startedAt,
+          task,
+          shoppingPlan,
+          SHOPPING_LIST_REVIEW,
+          rounds,
+          toolCalls,
+          promptVersions,
+          coachProvider,
+          '',
+          root,
+          'shopping_list'
+        );
+      }
+
+      console.log(`\n📋 Раунд ${round}: Safety Reviewer проверяет план...`);
+      const reviewed = await withFallback(chain, 'Safety Reviewer', cfg =>
+        askReviewer(createReviewerModel(cfg), promptVersions.reviewer, plan)
+      );
+      reviewerProvider = reviewed.cfg.id;
+      // Вердикт считает код, а не модель: score пересчитываем из рубрики и сравниваем
+      // с порогом, approve раньше minRounds принудительно переводим в revise.
     const review = applyMinRoundsGate(
       normalizeReview(reviewed.result, approveThreshold),
       round,
       minRounds
     );
     rounds.add(round, plan, review);
+    options.onRound?.(round, review);
 
-    console.log(`   Verdict: ${review.verdict}`);
-    console.log(`   Score: ${review.score}/10`);
-    if (review.issues.length > 0) {
-      console.log(`   Issues:\n     - ${review.issues.join('\n     - ')}`);
+      console.log(`   Verdict: ${review.verdict}`);
+      console.log(`   Score: ${review.score}/10`);
+      if (review.issues.length > 0) {
+        console.log(`   Issues:\n     - ${review.issues.join('\n     - ')}`);
+      }
+
+      if (review.verdict === 'needs_human_professional') {
+        console.log('\n🚨 Запрос требует консультации со специалистом. Остановка.');
+        return finish(startedAt, task, plan, review, rounds, toolCalls, promptVersions, coachProvider, reviewerProvider, root);
+      }
+
+      if (review.verdict === 'approve') {
+        // План сохраняется только после approve — решение harness, транспорт — MCP.
+        await savePlanViaMcp(mcp, plan);
+        console.log(`\n✅ План одобрен!\n📄 Сохранено в output.md через MCP (итоговый score: ${review.score}/10)`);
+        return finish(startedAt, task, plan, review, rounds, toolCalls, promptVersions, coachProvider, reviewerProvider, root);
+      }
+
+      // revise: если достигли лимита — сохраняем как есть
+      if (round === maxRounds) {
+        await savePlanViaMcp(mcp, plan);
+        console.log(`\n⚠️  Достигнут лимит раундов. Сохраняем последнюю версию.`);
+        console.log(`📄 Сохранено в output.md через MCP (score: ${review.score}/10, не полностью одобрено)`);
+        return finish(startedAt, task, plan, review, rounds, toolCalls, promptVersions, coachProvider, reviewerProvider, root);
+      }
+
+      issues = review.issues;
     }
 
-    if (review.verdict === 'needs_human_professional') {
-      console.log('\n🚨 Запрос требует консультации со специалистом. Остановка.');
-      return finish(startedAt, task, plan, review, rounds, toolCalls, promptVersions, coachProvider, reviewerProvider, root);
-    }
-
-    if (review.verdict === 'approve') {
-      // План сохраняется только после approve — решение harness (см. skills/plans.ts).
-      savePlan(plan, root);
-      console.log(`\n✅ План одобрен!\n📄 Сохранено в output.md (итоговый score: ${review.score}/10)`);
-      return finish(startedAt, task, plan, review, rounds, toolCalls, promptVersions, coachProvider, reviewerProvider, root);
-    }
-
-    // revise: если достигли лимита — сохраняем как есть
-    if (round === maxRounds) {
-      savePlan(plan, root);
-      console.log(`\n⚠️  Достигнут лимит раундов. Сохраняем последнюю версию.`);
-      console.log(`📄 Сохранено в output.md (score: ${review.score}/10, не полностью одобрено)`);
-      return finish(startedAt, task, plan, review, rounds, toolCalls, promptVersions, coachProvider, reviewerProvider, root);
-    }
-
-    issues = review.issues;
+    // Теоретически недостижимо, но нужно для полноты типов
+    throw new Error('Цикл runHealthAgent завершился неожиданно.');
+  } finally {
+    await mcpServers.close();
+    console.log('🔌 MCP: markdown-health отключён');
   }
-
-  // Теоретически недостижимо, но нужно для полноты типов
-  throw new Error('Цикл runHealthAgent завершился неожиданно.');
 }

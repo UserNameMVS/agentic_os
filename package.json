@@ -9,6 +9,7 @@
     "start": "next start",
     "replay": "tsx scripts/replay.ts",
     "eval": "tsx scripts/eval.ts",
+    "mcp:inspect": "tsx scripts/mcp-inspect.ts",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "repository": {
@@ -26,6 +27,7 @@
   "dependencies": {
     "@ai-sdk/google": "^4.0.44",
     "@ai-sdk/openai": "^4.0.42",
+    "@modelcontextprotocol/sdk": "^1.30.0",
     "@openai/agents": "^0.16.1",
     "@radix-ui/react-progress": "^1.1.16",
     "@radix-ui/react-select": "^2.3.7",

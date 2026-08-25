@@ -4,14 +4,7 @@
 // Системный промпт загружается harness'ом из prompts/healthCoach.*.md и передаётся
 // через instructions агента; в сам контекст запроса файлы больше не подставляются.
 import { Agent, Runner } from '@openai/agents';
-import type { RunItem, RunToolCallItem } from '@openai/agents';
-
-import { getProfileTool } from '../skills/profile';
-import { getRecentLogTool } from '../skills/logs';
-import { listFavoriteRecipesTool } from '../skills/recipes';
-import { suggestWorkoutTemplateTool } from '../skills/workouts';
-import { generateShoppingListTool } from '../skills/shopping';
-import { readLastApprovedPlanTool } from '../skills/lastPlan';
+import type { MCPServer, RunItem, RunToolCallItem, Tool } from '@openai/agents';
 
 export interface CoachRunResult {
   plan: string;
@@ -19,24 +12,25 @@ export interface CoachRunResult {
   toolCalls: string[];
 }
 
-// Простой фиксированный массив инструментов Health Coach — без реестров и плагинов.
-// savePlan сюда НЕ входит: персистентность плана контролирует harness (см. skills/plans.ts).
-export const COACH_TOOLS = [
-  getProfileTool,
-  getRecentLogTool,
-  listFavoriteRecipesTool,
-  suggestWorkoutTemplateTool,
-  generateShoppingListTool,
-  readLastApprovedPlanTool,
-];
+// Лимит шагов агентного цикла на один раунд: защита от бесконечных tool-call
+// петель и перерасхода токенов. Обычный план укладывается в 3-5 вызовов.
+const MAX_COACH_TURNS = 6;
 
-// Собирает агента: instructions — системный промпт, model — имя модели провайдера.
-export function buildCoachAgent(instructions: string, model: string): Agent {
+// Собирает агента: instructions — системный промпт, model — имя модели провайдера,
+// tools — локальные инструменты (см. skills/index.ts), mcpServers — подключённые
+// MCP-серверы (их tools агент видит как обычные функции).
+export function buildCoachAgent(
+  instructions: string,
+  model: string,
+  tools: Tool[] = [],
+  mcpServers: MCPServer[] = []
+): Agent {
   return new Agent({
     name: 'wellness_coach',
     instructions,
     model,
-    tools: COACH_TOOLS,
+    tools,
+    mcpServers,
     modelSettings: {
       // Ограничивает объём ответа, но с запасом: детальный wellness-план
       // (6 приёмов пищи + тренировка + триггеры) на русском легко уходит за
@@ -62,7 +56,10 @@ export async function runCoach(
         .join('\n')}\n\nИсправь план с учётом замечаний.`
     : '';
 
-  const result = await runner.run(agent, `${task}${revision}`.trim(), { stream: false });
+  const result = await runner.run(agent, `${task}${revision}`.trim(), {
+    stream: false,
+    maxTurns: MAX_COACH_TURNS,
+  });
 
   return {
     plan: String(result.finalOutput ?? ''),

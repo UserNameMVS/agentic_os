@@ -247,6 +247,10 @@ export function isFallbackable(err: unknown): boolean {
   if (typeof status === 'number') {
     if (status === 429 || status === 401 || status === 403 || status === 402) return true;
     if (status >= 500) return true;
+    // Некоторые провайдеры отдают квоты как 400: у Groq превышение TPM приходит
+    // статусом 400 с текстом «Request too large … on tokens per minute (TPM)».
+    // Это квота, а не наша ошибка схемы — отправляем по цепочке.
+    if (status === 400 && isRateLimitByMessage(err)) return true;
     return false;
   }
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
@@ -258,7 +262,9 @@ export function isFallbackable(err: unknown): boolean {
     /tokens? per minute|\btpm\b/.test(msg) ||
     /\b40[123]\b|unauthorized|forbidden|invalid api key|payment required/.test(msg) ||
     /\b5\d{2}\b|bad gateway|service unavailable|internal server error/.test(msg) ||
-    /fetch failed|econnrefused|etimedout|enotfound|socket hang up|terminated|network/.test(msg)
+    /fetch failed|econnrefused|etimedout|enotfound|socket hang up|terminated|network/.test(msg) ||
+    // Общая формулировка OpenAI SDK при сетевом сбое (без statusCode).
+    /connection error/.test(msg)
   );
 }
 
@@ -266,8 +272,15 @@ export function isFallbackable(err: unknown): boolean {
 export function isRateLimit(err: unknown): boolean {
   const status = (err as { statusCode?: number })?.statusCode;
   if (typeof status === 'number') return status === 429;
+  return isRateLimitByMessage(err);
+}
+
+// Текстовые признаки квоты/лимита (без учёта HTTP-статуса).
+function isRateLimitByMessage(err: unknown): boolean {
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-  return /\b429\b|rate.?limit|too many requests|quota/.test(msg);
+  return /\b429\b|rate.?limit|too many requests|quota/.test(msg) ||
+    // Формулировка Groq про TPM без слов «rate limit»: «Request too large … TPM».
+    /tokens? per minute|\btpm\b/.test(msg);
 }
 
 // Короткое описание ошибки для лога перехода (без стека и тела ответа).

@@ -18,16 +18,19 @@ export function readLastApprovedPlan(root = process.cwd()): string | null {
 }
 
 // Инструмент Health Coach: читает последний approved-план из data/output.md.
-export const readLastApprovedPlanTool = tool({
-  name: 'readLastApprovedPlan',
-  description: [
-    'Читает последний сохранённый (approved) wellness-план из data/output.md и возвращает его markdown.',
-    'Вызови, когда задача ссылается на «последний план», «последний одобренный план»,',
-    '«план из output», или когда надо построить список покупок/изменения «к последнему плану».',
-    'После вызова используй полученный текст как источник данных.',
-    'Параметров нет.',
-  ].join(' '),
-  // Опциональный параметр-заглушка (см. комментарий в skills/profile.ts).
-  parameters: z.object({ detail: z.string().optional() }),
-  execute: () => readLastApprovedPlan() ?? 'План не найден: data/output.md пуст или отсутствует.',
-});
+// Фабрика с инъекцией root — вместо модульного синглтона на неявном process.cwd().
+export function createReadLastApprovedPlanTool(root = process.cwd()) {
+  return tool({
+    name: 'readLastApprovedPlan',
+    description: [
+      'Читает последний сохранённый (approved) wellness-план из data/output.md и возвращает его markdown.',
+      'Вызови, когда задача ссылается на «последний план», «последний одобренный план»,',
+      '«план из output», или когда надо построить список покупок/изменения «к последнему плану».',
+      'После вызова используй полученный текст как источник данных.',
+      'Параметров нет.',
+    ].join(' '),
+    // Опциональный параметр-заглушка (см. комментарий в skills/profile.ts).
+    parameters: z.object({ detail: z.string().optional() }),
+    execute: () => readLastApprovedPlan(root) ?? 'План не найден: data/output.md пуст или отсутствует.',
+  });
+}

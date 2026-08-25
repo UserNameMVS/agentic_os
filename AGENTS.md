@@ -22,6 +22,8 @@ npm run build      # продакшен-сборка
 npm start          # запуск собранного приложения
 
 node scripts/browser-cases.mjs   # браузерные автотесты UI (нужен запущенный dev-сервер и доступные LLM)
+
+npm run mcp:inspect    # демо MCP-сервера: печатает его tools и resources
 ```
 
 Тестов и линтера в проекте нет. Ошибки замечаются через `next build` / `tsc`.
@@ -37,21 +39,28 @@ app/
 components/ui/                # shadcn/ui примитивы (button, card, alert, badge, ...)
 lib/utils.ts                  # cn() — merge классов (clsx + tailwind-merge)
 src/
-  agents/healthCoach.ts       # Health Coach на OpenAI Agents SDK: buildCoachAgent + runCoach (tools)
+  agents/healthCoach.ts       # Health Coach на OpenAI Agents SDK: buildCoachAgent (+ mcpServers) + runCoach
   agents/safetyReviewer.ts    # askReviewer — «чистый» агент, ТОЛЬКО текст плана на вход, без tools
-  harness/runHealthAgent.ts   # runHealthAgent(task, opts): оркестратор, предфильтр, фолбэк, resultKind "plan"|"shopping_list"
+  mcp/markdownHealthServer.ts # MCP-сервер над data/*.md (stdio): read_profile, read_recent_logs,
+                              #   append_daily_log, save_health_plan, list_recipes + ресурсы profile://me,
+                              #   logs://recent, recipes://all, plans://latest. Все логи — в stderr!
+  mcp/markdownClient.ts       # клиентская фабрика: спавн `node --import tsx` (без import 'tsx' — иначе Turbopack падает)
+  harness/runHealthAgent.ts   # runHealthAgent(task, opts): оркестратор, предфильтр, фолбэк, resultKind "plan"|"shopping_list";
+                              #   запускает и закрывает MCP-сервер, сохраняет план через MCP-tool save_health_plan
   harness/providers.ts        # реестр провайдеров + AI_FALLBACK_CHAIN (цепочка фолбэка, cooldown после 429)
   harness/validateReview.ts   # ReviewSchema + BreakdownSchema (рубрика 5×0–2), normalizeReview — вердикт по порогу назначает код, safeReviewWithRetry
   harness/rounds.ts           # RoundState { round, plan, review } + история раундов (RoundsTracker)
   harness/score.ts            # computeScore: итоговый score (последний approve) + флаг improved
   harness/promptVersions.ts   # загрузка промптов; ACTIVE_PROMPTS = { coach: 'v2', reviewer: 'v1' }
-  skills/                    # инструменты Health Coach: profile, logs, plans, shopping, workouts, recipes
-    profile.ts                # getProfile + getProfileTool (читает data/profile.md)
-    logs.ts                   # getRecentLog(days) + getRecentLogTool (последние N дней из data/log.md)
-    plans.ts                  # savePlan(markdown) — вызывает только harness после approve, не tool
-    shopping.ts               # generateShoppingList — модель передаёт items[] из плана, код валидирует (zod) и пишет data/shopping.md + readShoppingList
-    workouts.ts               # suggestWorkoutTemplate(goal) + tool (захардкоженные шаблоны)
-    recipes.ts                # listFavoriteRecipes + tool (читает data/recipes.md)
+  skills/                    # бизнес-логика данных + локальные tools (index.ts собирает их фабрикой createLocalCoachTools(root))
+    index.ts                  # createLocalCoachTools(root) — локальные tools коуча (workouts, shopping, lastPlan)
+    profile.ts                # getProfile — логика чтения data/profile.md (отдаёт MCP-сервер)
+    logs.ts                   # getRecentLog(days) / appendDailyLog — data/log.md (MCP-сервер)
+    plans.ts                  # savePlan(markdown) — вызывает только harness через MCP save_health_plan
+    shopping.ts               # createGenerateShoppingListTool(root) — модель передаёт items[], код валидирует (zod), пишет data/shopping.md
+    workouts.ts               # suggestWorkoutTemplate(goal) + createSuggestWorkoutTemplateTool() — захардкоженные шаблоны
+    recipes.ts                # listFavoriteRecipes — логика чтения data/recipes.md (MCP-сервер)
+    lastPlan.ts               # readLastApprovedPlan + createReadLastApprovedPlanTool(root) — чтение последнего плана
 prompts/
   healthCoach.v1.md             # системный промпт Health Coach (активная v1)
   healthCoach.v2.md            # пример смены версии без правок кода
@@ -84,18 +93,22 @@ POST /api/agent/run { "task": "..." }
   → runHealthAgent(task, maxRounds = 3)
       1. Предфильтр (regex): медицинские запросы блокируются ДО вызова LLM
       2. Загрузка активных промптов (promptVersions)
-      3. Цикл до maxRounds раундов: runCoach (Health Coach c tools) → askReviewer
-         - Health Coach сам вызывает getProfile/getRecentLog/... через function calling
-         - approve               → savePlan в data/output.md (решает harness), вернуть
+      3. Запуск MCP-сервера markdown-health (stdio, connectMcpServers с таймаутами);
+         save_health_plan скрыт от модели toolFilter'ом — сохранением управляет harness
+      4. Цикл до maxRounds раундов: runCoach (Health Coach c tools + mcpServers) → askReviewer
+         - Health Coach вызывает MCP-tools (read_profile, read_recent_logs, list_recipes…)
+           и локальные tools (suggestWorkoutTemplate, generateShoppingList, readLastApprovedPlan)
+         - approve               → save_health_plan через MCP (решает harness), вернуть
          - revise                → передать issues коучу для ревизии
          - needs_human_professional → остановиться сразу
-      4. Лимит раундов → сохранить последнюю версию как есть
+      5. Лимит раундов → сохранить последнюю версию как есть (через MCP)
+      6. finally: корректное закрытие MCP-сервера
   → { plan, review, rounds: [{ round, plan, review }], finalScore, improved, promptVersions, durationMs, toolCalls, providers: { coach, reviewer } }
 ```
 
 Ответы: `approve | revise | needs_human_professional`, `score` — 0–10.
 
-`toolCalls` — имена инструментов Health Coach, вызванных за все раунды (в порядке вызова); UI показывает их в блоке «Что сделал агент».
+`toolCalls` — имена инструментов Health Coach, вызванных за все раунды (в порядке вызова); MCP-tools (read_profile и т.п.) попадают в тот же список, что и локальные; UI показывает их в блоке «Что сделал агент».
 
 При `needs_human_professional` UI показывает предупреждение «Этот запрос требует консультации специалиста» и **не** отображает план.
 

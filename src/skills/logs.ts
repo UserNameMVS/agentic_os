@@ -1,9 +1,9 @@
-// Инструмент дневника: чтение последних N дней из data/log.md для Health Coach.
-// Одна ответственность — отдать свежие наблюдения (сон, еда, тренировки).
-import { readFileSync } from 'fs';
+// Логика дневника: чтение последних N дней и добавление записи в data/log.md.
+// Одна ответственность — свежие наблюдения (сон, еда, тренировки).
+// После перехода на MCP данные открывает MCP-сервер (read_recent_logs,
+// append_daily_log, resource logs://recent), а не tool агента напрямую.
+import { appendFileSync, readFileSync } from 'fs';
 import { join } from 'path';
-import { tool } from '@openai/agents';
-import { z } from 'zod';
 
 interface LogBlock {
   date: string;
@@ -47,22 +47,10 @@ export function getRecentLog(days = 7, root = process.cwd()): string {
   return window.map((x) => `## ${x.block.date}\n${x.block.body}`).join('\n\n');
 }
 
-// Инструмент Health Coach: параметр days — сколько последних дней дневника вернуть.
-export const getRecentLogTool = tool({
-  name: 'getRecentLog',
-  description: [
-    'Возвращает записи дневника (сон, тренировки, питание, самочувствие) за последние days дней.',
-    'Вызови, когда план должен учитывать недавние данные: сколько спал, какие тренировки были,',
-    'что ел, как себя чувствовал.',
-  ].join(' '),
-  parameters: z.object({
-    days: z
-      .number()
-      .int()
-      .min(1)
-      .max(30)
-      .describe('Сколько последних дней дневника вернуть (по умолчанию 7).'),
-  }),
-  strict: true,
-  execute: (input) => getRecentLog((input as { days?: number }).days ?? 7),
-});
+// Дописывает запись за сегодня в data/log.md блоком "## YYYY-MM-DD"
+// (тот же формат, который парсит parseLogBlocks).
+export function appendDailyLog(entry: string, root = process.cwd()): { ok: true } {
+  const date = new Date().toISOString().slice(0, 10);
+  appendFileSync(join(root, 'data', 'log.md'), `\n## ${date}\n${entry.trim()}\n`, 'utf-8');
+  return { ok: true };
+}

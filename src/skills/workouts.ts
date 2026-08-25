@@ -53,17 +53,21 @@ export function suggestWorkoutTemplate(goal: string): string {
 }
 
 // Инструмент Health Coach: шаблон тренировки под цель пользователя.
-export const suggestWorkoutTemplateTool = tool({
-  name: 'suggestWorkoutTemplate',
-  description: [
-    'Возвращает готовый шаблон тренировки (markdown) под цель (goal):',
-    'набор массы, сила, выносливость или тренировка дома.',
-    'Вызови, когда пользователь просит «шаблон тренировки», «план тренировок»,',
-    '«что делать в зале/дома», либо когда нужно подкрепить план конкретным занятием.',
-  ].join(' '),
-  parameters: z.object({
-    goal: z.string().describe('Цель тренировки, например "набор массы", "сила", "выносливость" или "дома".'),
-  }),
-  strict: true,
-  execute: (input) => suggestWorkoutTemplate((input as { goal: string }).goal),
-});
+// Фабрика (а не модульный синглтон) — единый стиль с остальными tools,
+// корень данных здесь не нужен, но подпись одинаковая.
+export function createSuggestWorkoutTemplateTool() {
+  return tool({
+    name: 'suggestWorkoutTemplate',
+    description: [
+      'Возвращает готовый шаблон тренировки (markdown) под цель (goal):',
+      'набор массы, сила, выносливость или тренировка дома.',
+      'Вызови, когда пользователь просит «шаблон тренировки», «план тренировок»,',
+      '«что делать в зале/дома», либо когда нужно подкрепить план конкретным занятием.',
+    ].join(' '),
+    parameters: z.object({
+      goal: z.string().describe('Цель тренировки, например "набор массы", "сила", "выносливость" или "дома".'),
+    }),
+    strict: true,
+    execute: (input) => suggestWorkoutTemplate((input as { goal: string }).goal),
+  });
+}
