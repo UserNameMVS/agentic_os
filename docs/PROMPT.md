@@ -2,51 +2,48 @@
 
 ## Контекст
 
-Next.js-приложение: агент Health Coach + Safety Reviewer, harness (loop, traces, evals, replay), собственный MCP-сервер src/mcp/markdownHealthServer.ts (stdio) с tools read_profile / read_recent_logs / append_daily_log / save_health_plan / list_recipes. Агент получает данные через этот MCP; shopping и workouts — локальные tools.
+Next.js-приложение: агент Health Coach + Safety Reviewer, harness (loop, traces, evals, replay), MCP-слой (свой markdown-сервер + внешний filesystem по конфигу), локальные tools shopping/workouts. Память агента — markdown-файлы (profile, log). Никакой БД в проекте нет.
 
 ## Задача
 
-Подключи внешние готовые MCP-серверы и покажи, что интеграция = конфиг, а не код.
+Добавь простой RAG: базу знаний, embeddings в Supabase pgvector и retrieval-tool для агента.
 
-1. Конфиг — src/mcp/servers.config.ts: Массив описаний серверов: { name, command, args, env?, enabled }. В нём:
-   - markdown-health (наш сервер) — enabled: true
-   - filesystem (@modelcontextprotocol/server-filesystem, доступ только к папкам data/ и plans/) — enabled: true
-   - weather (готовый MCP-сервер прогноза погоды на базе Open-Meteo, БЕЗ API-ключа) — enabled: true. Найди актуальный поддерживаемый пакет в npm и проверь, что он запускается через npx по stdio и отдаёт tool прогноза по координатам/городу. Зафиксируй выбранный пакет в конфиге и README.
-   - notion (официальный Notion MCP, @notionhq/notion-mcp-server) — enabled: false, включается автоматически при наличии NOTION_TOKEN в .env (internal integration token, без OAuth)
+1. База знаний — knowledge/: recipes.md, nutrition_rules.md, training_templates.md, recovery_rules.md, personal_preferences.md Заполни правдоподобным учебным контентом (по 10–15 небольших секций с ## заголовками в каждом файле).
 
-2. Подключение: harness читает конфиг и поднимает все enabled-серверы, отдавая их tools агенту единым списком.
+2. Ингест — scripts/ingest.ts:
+   - chunking по ## секциям (1 секция = 1 chunk, метаданные: file, heading)
+   - embeddings через OpenAI-compatible endpoint (модель из .env)
+   - запись в Supabase: таблица knowledge_chunks (id, file, heading, content, embedding vector)
+   - SQL-миграция создания таблицы и индекса — supabase/migrations/001_knowledge.sql
+   - `npm run ingest` идемпотентен: очищает и заливает заново
 
-3. Демо-сценарии:
-   - weather: задача «спланируй тренировку на завтра с учётом погоды» — агент вызывает weather-tool, при плохой погоде переносит активность в зал. Мы не писали ни строчки интеграции.
-   - filesystem: задача «сохрани мой план ещё и в отдельный файл plans/<дата>.md».
-   - notion (при токене): задача «сохрани план страницей в мой Notion» — агент создаёт страницу через notion-tools.
+3. Retriever — src/rag/retriever.ts: searchKnowledge(query, topK = 5): embed запроса → pgvector cosine similarity → chunks с file/heading/content/similarity
 
-4. Guardrails (двухуровневые, зафиксируй в README принцип «промпт — просьба, конфиг — стена»):
-   - filesystem: allowed directories = только data/ и plans/ на уровне запуска сервера
-     - правило в новой версии промпта коуча (healthCoach.vN.md)
-   - notion: доступ ограничен правами самой integration — в Notion ей выдаётся только одна страница/база «Wellness»; в промпте — писать только туда
-   - weather: read-only по природе, ограничений не требует (проговори это в README как пример того, что не все серверы одинаково опасны)
-   - в промпт коуча добавь: при планировании тренировок на открытом воздухе учитывать прогноз
+4. Интеграция: searchKnowledge подключается агенту как обычный tool с описанием «ищи в базе знаний рецепты, правила питания, шаблоны тренировок, правила восстановления». Новая версия промпта коуча: сначала искать в базе знаний, не выдумывать рецепты из головы.
 
 ## Требования
 
-- Добавление нового сервера = новая запись в servers.config.ts, ноль правок harness.
-- Сервер с enabled: false и без нужного env-токена пропускается молча, без ошибок.
-- В UI-списке «Что сделал агент» помечай источник tool-а: [markdown-health], [filesystem], [weather], [notion], [local].
-- README: таблица подключённых серверов (пакет, что даёт, авторизация); список ещё 2–3 полезных MCP (Google Calendar, Database, Web Search) — только упоминание, без подключения, с пометкой, что Calendar требует OAuth и потому вынесен за скобки.
+- В трейсе логируются запрос к retriever и заголовки найденных chunks — видно, чем агент пользовался.
+- UI: в списке действий агента показывать «🔍 knowledge: <query> → N chunks».
+- README: раздел «Memory vs RAG» — profile/log = личная память (кто ты), knowledge = база знаний (что мы умеем); объясни в 5–6 предложениях.
 
 ## Запрещено
 
-- Не подключать серверы, требующие OAuth-флоу — максимум token из .env для notion (и только за флагом enabled).
-- Не писать свои обёртки над внешними tools — агент получает их как есть.
-- Не давать filesystem-серверу доступ выше корня проекта.
-- Не хардкодить координаты/город для погоды в коде — агент берёт локацию из profile.md (добавь в профиль поле с городом, если его нет).
-  - Не пиши тесты и tdd
+- Никаких RAG-фреймворков (LangChain, LlamaIndex) — прямые SQL-запросы и fetch.
+- Никакого reranking, hybrid search, query rewriting — один embed, один similarity search.
+- Не переносить profile/log в БД — личная память остаётся в markdown/MCP.
+- Не пиши тесты и TDD
 
 ## Definition of Done
 
-- Демо «тренировка на завтра с учётом погоды» работает: в трейсе виден weather tool call, план ссылается на прогноз.
-- Демо с сохранением файла через filesystem MCP работает.
-- При наличии NOTION_TOKEN демо «сохрани в Notion» создаёт страницу; без токена сервер просто не поднимается и ничего не ломает.
-- Отключение любого сервера в конфиге убирает его tools у агента без ошибок.
-- В трейсах видны tools с префиксом источника.
+- `npm run ingest` заливает все chunks, повторный запуск не создаёт дублей.
+- Запрос «предложи ужин с высоким белком без молочки» → в трейсе виден retrieval, план опирается на chunks из knowledge/recipes.md.
+- Кейсы evals проходят; добавь шестой кейс knowledge-based-recipe.json, проверяющий, что retrieval был вызван.
+
+## При работе с БД и миграциями
+
+- всегда создавай `.sql` файлы для любых SQL-запросов, которые пользователь должен выполнить
+- помещай все `.sql` файлы в папку `/docs` в соответствующем проекте
+- каждый файл должен начинаться с номера, чтобы фиксировать порядок выполнения операций
+- вся схема базы данных должна быть задокументирована в папке `/docs` в отдельных `.sql` файлах
+- называй файлы в таком формате: `001_create_x_table.sql`, `002_change_rls_policy.sql`, `003_add_foreign_key.sql` и т.д.
